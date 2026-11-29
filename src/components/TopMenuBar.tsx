@@ -20,6 +20,7 @@ import {
   Check,
   CheckCircle2,
   Wifi,
+  Globe,
   Maximize2,
   Info,
   Mail,
@@ -42,6 +43,8 @@ interface TopMenuBarProps {
   onOpenSettings: () => void;
   onOpenShortcuts?: () => void;
   onOpenLanModal?: () => void;
+  isGlobalLiveActive?: boolean;
+  onOpenGlobalLive?: () => void;
   onNewTimer: () => void;
   onAddTimerType?: (type: 'countdown' | 'count_up' | 'end_time' | 'stopwatch' | 'clock' | 'empty' | 'spacer') => void;
   onQuickAddDuration: (durationSec: number, name: string) => void;
@@ -75,6 +78,8 @@ export const TopMenuBar: React.FC<TopMenuBarProps> = ({
   onOpenSettings,
   onOpenShortcuts,
   onOpenLanModal,
+  isGlobalLiveActive = false,
+  onOpenGlobalLive,
   onNewTimer,
   onAddTimerType,
   onQuickAddDuration,
@@ -930,19 +935,32 @@ export const TopMenuBar: React.FC<TopMenuBarProps> = ({
           )}
         </button>
 
-        {/* Cloud Status Icon */}
+        {/* Cloud & Global Live Status Icon */}
         <div className="relative">
           <button
             type="button"
             onClick={() => setShowCloudMenu(!showCloudMenu)}
-            title="Local-First Mode (Offline Guaranteed)"
-            className="glass-btn glass-btn-subtle w-7 h-7 rounded-full flex items-center justify-center cursor-pointer"
+            title={
+              isGlobalLiveActive
+                ? 'Global Live Link Broadcasting Worldwide'
+                : 'Local-First Mode & Global Live Link'
+            }
+            className={`glass-btn glass-btn-subtle w-7 h-7 rounded-full flex items-center justify-center cursor-pointer relative ${
+              isGlobalLiveActive ? 'glass-btn-emerald-active' : ''
+            }`}
           >
-            <Cloud className={`w-3.5 h-3.5 ${cloudStatus === 'synced' ? 'text-emerald-400' : 'text-cyan-400'}`} />
+            {isGlobalLiveActive ? (
+              <Globe className="w-3.5 h-3.5 text-emerald-200" />
+            ) : (
+              <Cloud className={`w-3.5 h-3.5 ${cloudStatus === 'synced' ? 'text-emerald-400' : 'text-cyan-400'}`} />
+            )}
+            {isGlobalLiveActive && (
+              <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-emerald-400 ring-2 ring-[#1b1b1e] animate-pulse" />
+            )}
           </button>
 
           {showCloudMenu && (
-            <div className={`glass-card absolute right-0 top-full mt-1.5 w-60 rounded-2xl p-3.5 text-xs animate-in fade-in zoom-in-95 duration-100 z-50 ${
+            <div className={`glass-card absolute right-0 top-full mt-1.5 w-64 rounded-2xl p-3.5 text-xs animate-in fade-in zoom-in-95 duration-100 z-50 ${
               isDark ? 'text-neutral-200' : 'text-slate-800'
             }`}>
               <div className={`flex items-center gap-1.5 font-semibold mb-1 ${isDark ? 'text-white' : 'text-slate-900'}`}>
@@ -950,13 +968,32 @@ export const TopMenuBar: React.FC<TopMenuBarProps> = ({
                 Local-First Storage Active
               </div>
               <p className={`text-[11px] mb-2.5 leading-relaxed ${isDark ? 'text-neutral-400' : 'text-slate-600'}`}>
-                All timers and cues are saved locally to your device via IndexedDB. No internet connection is needed.
+                All timers and cues are saved locally to your device. Share a Global Live Link whenever remote viewers need real-time access worldwide.
               </p>
-              <div className={`text-[10px] font-mono px-2.5 py-1.5 rounded-xl border ${
+              <div className={`text-[10px] font-mono px-2.5 py-1.5 rounded-xl border mb-2.5 ${
                 isDark ? 'text-cyan-300 bg-cyan-950/35 border-cyan-500/30' : 'text-cyan-800 bg-cyan-50 border-cyan-200'
               }`}>
                 Cross-Window Sync: CONNECTED
               </div>
+              {onOpenGlobalLive && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowCloudMenu(false);
+                    onOpenGlobalLive();
+                  }}
+                  className={`glass-btn w-full px-3 py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer ${
+                    isGlobalLiveActive ? 'glass-btn-emerald-active' : 'glass-btn-emerald'
+                  }`}
+                >
+                  <Globe className="w-3.5 h-3.5" />
+                  <span>
+                    {isGlobalLiveActive
+                      ? 'Manage Global Live Link (LIVE)'
+                      : 'Global Live Link (Worldwide)...'}
+                  </span>
+                </button>
+              )}
             </div>
           )}
         </div>

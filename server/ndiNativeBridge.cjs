@@ -621,12 +621,16 @@ class NdiNativeBridge {
   safeDestroyInstance(instance) {
     if (!instance || !this.fnSendDestroy) return;
     this.pendingDestroyInstances.add(instance);
+    let attempts = 0;
+    const MAX_ATTEMPTS = 120; // 3 seconds max wait for in-flight async call
 
     const attemptDestroy = () => {
-      if (this.inFlightInstances.has(instance)) {
+      if (this.inFlightInstances.has(instance) && attempts < MAX_ATTEMPTS) {
+        attempts += 1;
         setTimeout(attemptDestroy, 25);
         return;
       }
+      this.inFlightInstances.delete(instance);
       this.pendingDestroyInstances.delete(instance);
       this.inFlightBuffers.delete(instance);
       try {

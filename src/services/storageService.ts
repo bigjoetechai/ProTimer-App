@@ -142,6 +142,9 @@ class StorageService {
     }
   }
 
+  private isNativeSyncInFlight = false;
+  private nativeSyncPending = false;
+
   /**
    * Persist a complete snapshot to Windows AppData (%APPDATA%\ProTimer) when running in Electron.
    */
@@ -150,27 +153,43 @@ class StorageService {
     if (this.syncTimeout) {
       clearTimeout(this.syncTimeout);
     }
-    this.syncTimeout = setTimeout(async () => {
-      try {
-        if (!this.dbPromise) return;
-        const db = await this.dbPromise;
-        const [timers, lists] = await Promise.all([
-          db.getAll(TIMERS_STORE),
-          db.getAll(LISTS_STORE),
-        ]);
-        const preferences = this.getPreferences();
-        const runLogs = this.getRunLogs();
-        await window.electronAPI?.writeUserData({
-          timers,
-          lists,
-          preferences,
-          runLogs,
-          updatedAt: Date.now(),
-        });
-      } catch (e) {
-        console.warn('Failed to sync user data to native AppData:', e);
+    this.syncTimeout = setTimeout(() => {
+      this.syncTimeout = null;
+      void this.flushNativeSync();
+    }, 1500);
+  }
+
+  private async flushNativeSync(): Promise<void> {
+    if (this.isNativeSyncInFlight) {
+      this.nativeSyncPending = true;
+      return;
+    }
+    this.isNativeSyncInFlight = true;
+    try {
+      if (!this.dbPromise || !window.electronAPI?.writeUserData) return;
+      const db = await this.dbPromise;
+      const [timers, lists] = await Promise.all([
+        db.getAll(TIMERS_STORE),
+        db.getAll(LISTS_STORE),
+      ]);
+      const preferences = this.getPreferences();
+      const runLogs = this.getRunLogs();
+      await window.electronAPI.writeUserData({
+        timers,
+        lists,
+        preferences,
+        runLogs,
+        updatedAt: Date.now(),
+      });
+    } catch (e) {
+      console.warn('Failed to sync user data to native AppData:', e);
+    } finally {
+      this.isNativeSyncInFlight = false;
+      if (this.nativeSyncPending) {
+        this.nativeSyncPending = false;
+        this.scheduleNativeSync();
       }
-    }, 250);
+    }
   }
 
   // --- PREFERENCES (localStorage + Electron AppData) ---

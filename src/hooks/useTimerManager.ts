@@ -21,11 +21,25 @@ export function useTimerManager() {
   useEffect(() => {
     let isMounted = true;
 
+    let lastListsSig = '';
+    let lastRunLogsSig = '';
+
+    const computeListsSig = (items: TimerList[]) =>
+      items.map((l) => `${l.id}:${l.name}:${l.color || ''}:${l.timerIds.length}`).join('|');
+    const computeLogsSig = (logs: TimerRunLogEntry[]) => {
+      const top = logs[0];
+      return `${logs.length}:${top ? `${top.id}:${top.status}:${top.elapsedSeconds}` : ''}`;
+    };
+
     timerManagerService.initialize().then(() => {
       if (isMounted) {
         setIsReady(true);
-        setLists(timerManagerService.getAllLists());
-        setRunLogs([...timerManagerService.getRunLogs()]);
+        const initLists = timerManagerService.getAllLists();
+        const initLogs = timerManagerService.getRunLogs();
+        lastListsSig = computeListsSig(initLists);
+        lastRunLogsSig = computeLogsSig(initLogs);
+        setLists(initLists);
+        setRunLogs([...initLogs]);
       }
     });
 
@@ -33,8 +47,20 @@ export function useTimerManager() {
       if (isMounted) {
         setSnapshot(newSnapshot);
         setTimers([...newTimers]);
-        setLists(timerManagerService.getAllLists());
-        setRunLogs([...timerManagerService.getRunLogs()]);
+
+        const nextLists = timerManagerService.getAllLists();
+        const nextListsSig = computeListsSig(nextLists);
+        if (nextListsSig !== lastListsSig) {
+          lastListsSig = nextListsSig;
+          setLists(nextLists);
+        }
+
+        const nextLogs = timerManagerService.getRunLogs();
+        const nextLogsSig = computeLogsSig(nextLogs);
+        if (nextLogsSig !== lastRunLogsSig) {
+          lastRunLogsSig = nextLogsSig;
+          setRunLogs([...nextLogs]);
+        }
       }
     });
 

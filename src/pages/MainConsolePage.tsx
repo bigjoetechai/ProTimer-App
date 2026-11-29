@@ -20,6 +20,7 @@ import {
   TimerHistoryLogView,
   KeyboardShortcutsModal,
   SaveListAsTemplateModal,
+  RemoteShareModal,
 } from '../components';
 import { TimerTable, TimerEditorModal } from '../timers';
 import { MessageEditorModal } from '../messages';
@@ -34,6 +35,12 @@ import { timerManagerService } from '../services/timerManager';
 import { ndiStreamService, NdiStreamStatus } from '../services/ndiStreamService';
 import { shortcutsManager, formatShortcutTokens, ShortcutBinding } from '../services/shortcutsManager';
 import { ListTemplate, TemplateLoadMode } from '../services/listTemplatesService';
+import {
+  cloudLiveService,
+  getSavedActiveRoomId,
+  LiveBroadcastInput,
+  LiveRoomDoc,
+} from '../services/cloudLiveService';
 
 export const MainConsolePage: React.FC = () => {
   const {
@@ -134,6 +141,8 @@ export const MainConsolePage: React.FC = () => {
   const shortcutFeedbackTimerRef = useRef<number | null>(null);
   const [isLanModalOpen, setIsLanModalOpen] = useState(false);
   const [lanModalMode, setLanModalMode] = useState<'lan_control' | 'lan_display'>('lan_control');
+  const [isRemoteShareOpen, setIsRemoteShareOpen] = useState(false);
+  const [activeCloudRoom, setActiveCloudRoom] = useState<LiveRoomDoc | null>(null);
   const [isPreviewPopoutOpen, setIsPreviewPopoutOpen] = useState(false);
   const [isMultiPreviewPopoutOpen, setIsMultiPreviewPopoutOpen] = useState(false);
   const [isPresenterPopoutOpen, setIsPresenterPopoutOpen] = useState(false);
@@ -199,6 +208,88 @@ export const MainConsolePage: React.FC = () => {
   const currentList = useMemo(() => {
     return lists.find((l) => l.id === snapshot.activeListId) || lists[0] || { id: 'list_1', name: 'List 1', timerIds: [] };
   }, [lists, snapshot.activeListId]);
+
+  // Global Cloud Live Link broadcast payload
+  const cloudBroadcastInput = useMemo<LiveBroadcastInput>(
+    () => ({
+      listId: currentList.id,
+      listName: currentList.name,
+      snapshot,
+      timers,
+      activeTimer,
+      cuedTimer,
+      activeMessage: payload?.activeMessage ?? null,
+      isBlackout: Boolean(payload?.isBlackout),
+      isClockMode: Boolean(payload?.isClockMode),
+    }),
+    [
+      currentList.id,
+      currentList.name,
+      snapshot,
+      timers,
+      activeTimer,
+      cuedTimer,
+      payload?.activeMessage,
+      payload?.isBlackout,
+      payload?.isClockMode,
+    ]
+  );
+
+  const cloudBroadcastInputRef = useRef<LiveBroadcastInput>(cloudBroadcastInput);
+  cloudBroadcastInputRef.current = cloudBroadcastInput;
+
+  // Auto-reattach previously active Global Live Room on auth restoration
+  useEffect(() => {
+    let cancelled = false;
+    const unsub = cloudLiveService.subscribeAuth(async (user) => {
+      if (!user || !user.emailVerified) {
+        if (!cancelled) setActiveCloudRoom(null);
+        return;
+      }
+      const savedId = getSavedActiveRoomId();
+      if (!savedId) return;
+      try {
+        const myRooms = await cloudLiveService.listMyRooms();
+        if (cancelled) return;
+        const found = myRooms.find((r) => r.roomId === savedId);
+        if (found) {
+          await cloudLiveService.attachExistingRoom(found.roomId);
+          if (!cancelled) {
+            setActiveCloudRoom(found);
+          }
+        }
+      } catch {
+        // Non-fatal: operator can reopen Global Live Link modal to reconnect
+      }
+    });
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, []);
+
+  // Push real-time state & cue updates whenever active cloud room is live
+  useEffect(() => {
+    if (!activeCloudRoom || !activeCloudRoom.isLive) return;
+    void cloudLiveService.syncLiveState(activeCloudRoom.roomId, cloudBroadcastInput, {
+      isLive: activeCloudRoom.isLive,
+      showSchedule: activeCloudRoom.showSchedule,
+    });
+  }, [activeCloudRoom, cloudBroadcastInput]);
+
+  // Gentle 30-second drift-correction heartbeat while timer is actively running
+  useEffect(() => {
+    if (!activeCloudRoom || !activeCloudRoom.isLive) return;
+    const isRunning = snapshot.status === 'running' || snapshot.status === 'overtime';
+    if (!isRunning) return;
+    const timer = window.setInterval(() => {
+      void cloudLiveService.syncLiveState(activeCloudRoom.roomId, cloudBroadcastInputRef.current, {
+        isLive: activeCloudRoom.isLive,
+        showSchedule: activeCloudRoom.showSchedule,
+      });
+    }, 30000);
+    return () => window.clearInterval(timer);
+  }, [activeCloudRoom, snapshot.status]);
 
   const listsSignature = useMemo(
     () => lists.map((l) => `${l.id}:${l.name}`).join('|'),
@@ -639,6 +730,8 @@ export const MainConsolePage: React.FC = () => {
         onOpenSettings={() => setIsSettingsOpen(true)}
         onOpenShortcuts={() => setIsShortcutsModalOpen(true)}
         onOpenLanModal={() => setIsLanModalOpen(true)}
+        isGlobalLiveActive={Boolean(activeCloudRoom?.isLive)}
+        onOpenGlobalLive={() => setIsRemoteShareOpen(true)}
         onNewTimer={handleAddNewTimer}
         onAddTimerType={handleAddTimerType}
         onQuickAddDuration={handleQuickAdd}
@@ -923,6 +1016,8 @@ export const MainConsolePage: React.FC = () => {
         }}
         isLanControlActive={isLanModalOpen && lanModalMode === 'lan_control'}
         isLanDisplayActive={isLanModalOpen && lanModalMode === 'lan_display'}
+        isGlobalLiveActive={Boolean(activeCloudRoom?.isLive)}
+        onOpenGlobalLive={() => setIsRemoteShareOpen(true)}
         fullscreenMonitor={selectedMonitorId}
         onChangeMonitor={(m) => {
           setSelectedMonitor(m, snapshot.activeListId);
@@ -1158,6 +1253,14 @@ export const MainConsolePage: React.FC = () => {
         activeListId={snapshot.activeListId}
         activeListName={currentList.name}
         mode={lanModalMode}
+      />
+
+      <RemoteShareModal
+        isOpen={isRemoteShareOpen}
+        onClose={() => setIsRemoteShareOpen(false)}
+        activeRoom={activeCloudRoom}
+        onActiveRoomChange={setActiveCloudRoom}
+        broadcastInput={cloudBroadcastInput}
       />
 
       {/* TRANSIENT KEYBOARD SHORTCUT FEEDBACK TOAST */}

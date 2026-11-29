@@ -80,6 +80,9 @@ class DisplaySyncService {
   private lastBusFrameAt: number = 0;
   private optimisticLockUntil: number = 0;
   private hasReceivedMasterSync: boolean = false;
+  private masterSseOpen: boolean = false;
+  private isPollingMasterCommands: boolean = false;
+  private isFetchingClientState: boolean = false;
 
   constructor() {
     this.bus = new CrossWindowBus('protimer_sync_v1');
@@ -94,6 +97,9 @@ class DisplaySyncService {
       this.lastPayload = this.buildPayload(initialSnap.status, initialSnap.currentSeconds);
     }
     this.setupListeners();
+    if (typeof window !== 'undefined') {
+      window.addEventListener('beforeunload', () => this.cleanupConnections());
+    }
     if (this.isMaster) {
       this.startMasterPolling();
       // Push initial state immediately so LAN remote clients have state ready
@@ -103,6 +109,38 @@ class DisplaySyncService {
           this.broadcastCurrentState(snap.status, snap.currentSeconds, true);
         }
       }, 50);
+    }
+  }
+
+  private cleanupConnections(): void {
+    if (this.masterPollInterval) {
+      clearInterval(this.masterPollInterval);
+      this.masterPollInterval = null;
+    }
+    if (this.clientPollInterval) {
+      clearInterval(this.clientPollInterval);
+      this.clientPollInterval = null;
+    }
+    if (this.trailingLanPushTimeout) {
+      clearTimeout(this.trailingLanPushTimeout);
+      this.trailingLanPushTimeout = null;
+    }
+    if (this.masterEventSource) {
+      try {
+        this.masterEventSource.close();
+      } catch {
+        // ignore
+      }
+      this.masterEventSource = null;
+      this.masterSseOpen = false;
+    }
+    if (this.clientEventSource) {
+      try {
+        this.clientEventSource.close();
+      } catch {
+        // ignore
+      }
+      this.clientEventSource = null;
     }
   }
 
@@ -224,6 +262,9 @@ class DisplaySyncService {
       logoImageUrl: resolvedLogo,
       listActiveCues: resolvedListCues,
       preferences: resolvedPrefs,
+      fullLists: incoming.fullLists ?? prev?.fullLists,
+      allTimers: incoming.allTimers ?? prev?.allTimers,
+      runLogs: incoming.runLogs ?? prev?.runLogs,
     };
   }
 
@@ -426,17 +467,54 @@ class DisplaySyncService {
   }
 
   /**
-   * Listen via real-time SSE + fast fallback polling for incoming LAN commands sent by remote tablets/phones.
+   * Listen via real-time SSE + resilient fallback polling (only when SSE is disconnected)
+   * for incoming LAN commands sent by remote tablets/phones.
    */
   private startMasterPolling() {
     if (typeof window === 'undefined' || !this.isMaster) return;
+
+    const drainPendingCommands = async () => {
+      if (!this.isMaster || this.isPollingMasterCommands) return;
+      this.isPollingMasterCommands = true;
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timeoutId = controller ? setTimeout(() => controller.abort(), 3000) : null;
+      try {
+        const res = await fetch(resolveApiUrl('/api/lan/commands'), {
+          signal: controller?.signal,
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (Array.isArray(data.commands) && data.commands.length > 0) {
+            for (const cmd of data.commands) {
+              if (this.markCommandExecuted(cmd.id)) {
+                this.handleRemoteCommand(cmd.command, cmd.payload);
+              }
+            }
+          }
+        }
+      } catch {
+        // Silently ignore if offline or timed out
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId);
+        this.isPollingMasterCommands = false;
+      }
+    };
 
     // 1. Instant real-time SSE listener for COMMAND_DISPATCHED (~1ms latency)
     try {
       if (this.masterEventSource) {
         this.masterEventSource.close();
       }
-      this.masterEventSource = new EventSource(resolveApiUrl('/api/lan/stream'));
+      this.masterSseOpen = false;
+      this.masterEventSource = new EventSource(resolveApiUrl('/api/lan/stream?role=master'));
+      this.masterEventSource.onopen = () => {
+        this.masterSseOpen = true;
+        // Drain any commands queued while disconnected
+        void drainPendingCommands();
+      };
+      this.masterEventSource.onerror = () => {
+        this.masterSseOpen = false;
+      };
       this.masterEventSource.onmessage = (event) => {
         if (!this.isMaster) return;
         try {
@@ -452,28 +530,17 @@ class DisplaySyncService {
         }
       };
     } catch {
-      // Fallback to polling if SSE unavailable
+      this.masterSseOpen = false;
     }
 
-    // 2. Fast fallback polling (120ms) to drain pendingCommands queue
-    this.masterPollInterval = setInterval(async () => {
-      if (!this.isMaster) return;
-      try {
-        const res = await fetch(resolveApiUrl('/api/lan/commands'));
-        if (res.ok) {
-          const data = await res.json();
-          if (Array.isArray(data.commands) && data.commands.length > 0) {
-            for (const cmd of data.commands) {
-              if (this.markCommandExecuted(cmd.id)) {
-                this.handleRemoteCommand(cmd.command, cmd.payload);
-              }
-            }
-          }
-        }
-      } catch {
-        // Silently ignore if offline or in preview
-      }
-    }, 120);
+    // 2. Fallback polling ONLY when SSE is not connected (1000ms with in-flight guard)
+    if (this.masterPollInterval) {
+      clearInterval(this.masterPollInterval);
+    }
+    this.masterPollInterval = setInterval(() => {
+      if (!this.isMaster || this.masterSseOpen) return;
+      void drainPendingCommands();
+    }, 1000);
   }
 
   /**
@@ -513,7 +580,7 @@ class DisplaySyncService {
         };
 
         this.clientEventSource.onerror = () => {
-          // SSE failed or reconnecting, fallback to polling
+          // SSE failed or reconnecting, fallback polling will take over if frames stall
         };
       } catch {
         // SSE not supported or blocked
@@ -522,10 +589,19 @@ class DisplaySyncService {
 
     connectSse();
 
-    // 2. Initial fetch + fallback polling (only used if SSE/BroadcastChannel isn't actively streaming)
+    // 2. Initial fetch + fallback polling (ONLY fires when BroadcastChannel AND SSE have been silent > 2.5s)
     const fetchState = async (isInitial = false) => {
+      if (this.isFetchingClientState) return;
+      if (!isInitial && this.hasReceivedMasterSync && Date.now() - this.lastRealtimeFrameAt < 2500) {
+        return;
+      }
+      this.isFetchingClientState = true;
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timeoutId = controller ? setTimeout(() => controller.abort(), 4000) : null;
       try {
-        const res = await fetch(resolveApiUrl('/api/lan/state'));
+        const res = await fetch(resolveApiUrl('/api/lan/state'), {
+          signal: controller?.signal,
+        });
         if (res.ok) {
           const data = await res.json();
           if (data.state) {
@@ -533,15 +609,20 @@ class DisplaySyncService {
           }
         }
       } catch {
-        // Ignore network drops
+        // Ignore network drops / timeouts
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId);
+        this.isFetchingClientState = false;
       }
     };
 
-    fetchState(true);
+    void fetchState(true);
     if (this.clientPollInterval) {
       clearInterval(this.clientPollInterval);
     }
-    this.clientPollInterval = setInterval(() => fetchState(false), 400);
+    this.clientPollInterval = setInterval(() => {
+      void fetchState(false);
+    }, 1500);
   }
 
   private handleRemoteCommand(command: string, payload?: unknown) {
@@ -856,13 +937,18 @@ class DisplaySyncService {
     this.isPushingLanState = true;
     this.lastLanPushAt = Date.now();
 
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 4000) : null;
+
     fetch(resolveApiUrl('/api/lan/state'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal: controller?.signal,
       body: JSON.stringify(nextToPush),
     })
       .catch(() => {})
       .finally(() => {
+        if (timeoutId) clearTimeout(timeoutId);
         this.isPushingLanState = false;
         if (this.pendingLanPush) {
           this.flushLanPushQueue();
@@ -877,7 +963,7 @@ class DisplaySyncService {
     this.lastPayload = payload;
     this.notifyListeners(payload);
 
-    // Optimize BroadcastChannel payload so 20Hz ticks don't structured-clone megabytes of unchanged base64 strings
+    // Optimize BroadcastChannel payload so ticks don't structured-clone megabytes of unchanged base64 strings
     const busPrefs = payload.preferences
       ? {
           ...payload.preferences,
@@ -919,13 +1005,17 @@ class DisplaySyncService {
       };
     });
 
-    this.bus.post('SYNC_FRAME', {
+    // On routine running ticks, omit heavy desktop-only history/all-timers clones from same-device BroadcastChannel
+    const busFrame: DisplaySyncPayload = {
       ...payload,
       backgroundImageUrl: busBgToSend,
       logoImageUrl: busLogoToSend,
       listActiveCues: busListCues,
       preferences: busPrefs,
-    });
+      ...(immediate ? {} : { fullLists: undefined, allTimers: undefined, runLogs: undefined }),
+    };
+
+    this.bus.post('SYNC_FRAME', busFrame);
 
     // Push state to LAN/NDI API for remote network capture & mobile/desktop controllers
     if (this.isMaster && typeof window !== 'undefined') {
@@ -990,9 +1080,11 @@ class DisplaySyncService {
 
       this.pendingLanPush = { state: lanPayload, timers: allActiveTimers };
 
-      if (!structuralChange && now - this.lastLanPushAt < 95) {
+      // 200ms (5Hz) throttle for routine running ticks; 0ms immediate for structural/button actions
+      const ROUTINE_PUSH_INTERVAL_MS = 200;
+      if (!structuralChange && now - this.lastLanPushAt < ROUTINE_PUSH_INTERVAL_MS) {
         if (!this.trailingLanPushTimeout) {
-          const remainingMs = Math.max(15, 95 - (now - this.lastLanPushAt));
+          const remainingMs = Math.max(20, ROUTINE_PUSH_INTERVAL_MS - (now - this.lastLanPushAt));
           this.trailingLanPushTimeout = setTimeout(() => {
             this.trailingLanPushTimeout = null;
             this.flushLanPushQueue();

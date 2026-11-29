@@ -143,9 +143,11 @@ class TimerManagerService {
   private runLogs: TimerRunLogEntry[] = [];
   private activeLogIdByTimerId: Map<string, string> = new Map();
 
-  // Central high-resolution tick interval
+  // Central drift-free wall-clock tick interval (10Hz internal precision, smart UI notification throttling)
   private intervalHandle: number | null = null;
-  private readonly TICK_RATE_MS = 50; // 20 ticks per second for silky smooth UI
+  private readonly TICK_RATE_MS = 100;
+  private lastTickRenderKey: string = '';
+  private lastTickNotifyAt: number = 0;
 
   // Configurable duration adjustment increment (default: 60s / 1 min)
   private durationIncrementSeconds: number = 60;
@@ -1663,7 +1665,31 @@ class TimerManagerService {
     });
 
     completedTimers.forEach((t) => this.handleTimerCompletion(t));
-    this.notifySubscribers();
+
+    // Only notify React UI & displays when a displayed second/status/alert changed (or 10Hz for stopwatches / 250ms heartbeat)
+    let hasStopwatch = false;
+    let renderKey = '';
+    this.runningTimerIds.forEach((id) => {
+      const t = this.timers.get(id);
+      if (!t) return;
+      if (t.type === 'stopwatch') {
+        hasStopwatch = true;
+      }
+      const secBucket = Math.floor(t.remainingSeconds);
+      const alertCount = t.triggeredAlertIds ? t.triggeredAlertIds.length : 0;
+      renderKey += `${t.id}:${t.status}:${secBucket}:${alertCount}|`;
+    });
+
+    if (
+      completedTimers.length > 0 ||
+      hasStopwatch ||
+      renderKey !== this.lastTickRenderKey ||
+      now - this.lastTickNotifyAt >= 250
+    ) {
+      this.lastTickRenderKey = renderKey;
+      this.lastTickNotifyAt = now;
+      this.notifySubscribers();
+    }
   }
 
   /**

@@ -7,7 +7,7 @@
  * NDI, Stage, LAN, and Main Console).
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AppPreferences,
   DEFAULT_PREFERENCES,
@@ -56,34 +56,36 @@ export function useLivePreferences(payloadPrefs?: AppPreferences): AppPreference
     };
   }, []);
 
-  if (payloadPrefs) {
-    const hasPayloadListBg =
-      payloadPrefs.listBackgroundImages &&
-      Object.keys(payloadPrefs.listBackgroundImages).length > 0;
-    const hasPayloadListLogo =
-      payloadPrefs.listLogoImages &&
-      Object.keys(payloadPrefs.listLogoImages).length > 0;
+  return useMemo(() => {
+    if (payloadPrefs) {
+      const hasPayloadListBg =
+        payloadPrefs.listBackgroundImages &&
+        Object.keys(payloadPrefs.listBackgroundImages).length > 0;
+      const hasPayloadListLogo =
+        payloadPrefs.listLogoImages &&
+        Object.keys(payloadPrefs.listLogoImages).length > 0;
 
-    return ensureBebasCountdownDefault({
-      ...DEFAULT_PREFERENCES,
-      ...localPrefs,
-      ...payloadPrefs,
-      backgroundImageDataUrl:
-        sanitizeImageUrl(payloadPrefs.backgroundImageDataUrl) ||
-        sanitizeImageUrl(localPrefs.backgroundImageDataUrl),
-      logoImageDataUrl:
-        sanitizeImageUrl(payloadPrefs.logoImageDataUrl) ||
-        sanitizeImageUrl(localPrefs.logoImageDataUrl),
-      listBackgroundImages: hasPayloadListBg
-        ? payloadPrefs.listBackgroundImages
-        : localPrefs.listBackgroundImages || {},
-      listLogoImages: hasPayloadListLogo
-        ? payloadPrefs.listLogoImages
-        : localPrefs.listLogoImages || {},
-    });
-  }
+      return ensureBebasCountdownDefault({
+        ...DEFAULT_PREFERENCES,
+        ...localPrefs,
+        ...payloadPrefs,
+        backgroundImageDataUrl:
+          sanitizeImageUrl(payloadPrefs.backgroundImageDataUrl) ||
+          sanitizeImageUrl(localPrefs.backgroundImageDataUrl),
+        logoImageDataUrl:
+          sanitizeImageUrl(payloadPrefs.logoImageDataUrl) ||
+          sanitizeImageUrl(localPrefs.logoImageDataUrl),
+        listBackgroundImages: hasPayloadListBg
+          ? payloadPrefs.listBackgroundImages
+          : localPrefs.listBackgroundImages || {},
+        listLogoImages: hasPayloadListLogo
+          ? payloadPrefs.listLogoImages
+          : localPrefs.listLogoImages || {},
+      });
+    }
 
-  return ensureBebasCountdownDefault(localPrefs);
+    return ensureBebasCountdownDefault(localPrefs);
+  }, [localPrefs, payloadPrefs]);
 }
 
 export const COMMON_SYSTEM_FONTS: string[] = [

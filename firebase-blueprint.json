@@ -1,0 +1,328 @@
+{
+  "entities": {
+    "LiveRoom": {
+      "title": "LiveRoom",
+      "description": "A globally shareable real-time ProTimer broadcast room holding live timer state, stage messages, and display configuration.",
+      "type": "object",
+      "properties": {
+        "roomId": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "High-entropy unique room identifier used in the shareable viewer URL."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Firebase Auth UID of the operator who owns and controls this broadcast room."
+        },
+        "listId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Local ProTimer cue list ID currently synced to this room."
+        },
+        "listName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display name of the synced timer list."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140,
+          "description": "Event or room title shown to remote viewers."
+        },
+        "isLive": {
+          "type": "boolean",
+          "description": "Whether the room is currently broadcasting live to anyone with the link."
+        },
+        "showSchedule": {
+          "type": "boolean",
+          "description": "Whether remote viewers can see the full schedule / cue list alongside the live timer."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["idle", "cued", "running", "paused", "completed", "overtime"],
+          "description": "Current playback status of the active timer."
+        },
+        "activeTimerId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "ID of the active timer cue (empty string if none)."
+        },
+        "activeTimerName": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Display name of the active timer cue."
+        },
+        "activeTimerType": {
+          "type": "string",
+          "enum": ["countdown", "count_up", "stopwatch", "digital_clock", "meeting_timer", "empty", "spacer", "count_down"],
+          "description": "Mode/type of the active timer."
+        },
+        "activeEndAction": {
+          "type": "string",
+          "enum": ["stop", "count_up", "next_timer", "loop", "blackout", "none"],
+          "description": "Configured behavior when the active timer reaches zero."
+        },
+        "cuedTimerId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "ID of the next cued timer."
+        },
+        "cuedTimerName": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Display name of the next cued timer."
+        },
+        "durationSeconds": {
+          "type": "number",
+          "description": "Total duration of the active timer in seconds (0 to 864000)."
+        },
+        "baseRemainingSeconds": {
+          "type": "number",
+          "description": "Remaining seconds at syncEpochMs for drift-free remote ticking."
+        },
+        "baseElapsedSeconds": {
+          "type": "number",
+          "description": "Elapsed seconds at syncEpochMs for drift-free count-up/stopwatch ticking."
+        },
+        "syncEpochMs": {
+          "type": "number",
+          "description": "Epoch timestamp in milliseconds when baseRemainingSeconds and baseElapsedSeconds were captured."
+        },
+        "speed": {
+          "type": "number",
+          "description": "Timer playback speed percentage (1 to 200; 100 = 1.0x)."
+        },
+        "alert1Seconds": {
+          "type": "number",
+          "description": "Warning alert threshold in seconds (-1 when disabled)."
+        },
+        "alert1Color": {
+          "type": "string",
+          "maxLength": 24,
+          "description": "CSS hex color for Alert 1."
+        },
+        "alert1Flash": {
+          "type": "boolean",
+          "description": "Whether Alert 1 flashes on screen."
+        },
+        "alert2Seconds": {
+          "type": "number",
+          "description": "Danger alert threshold in seconds (-1 when disabled)."
+        },
+        "alert2Color": {
+          "type": "string",
+          "maxLength": 24,
+          "description": "CSS hex color for Alert 2."
+        },
+        "alert2Flash": {
+          "type": "boolean",
+          "description": "Whether Alert 2 flashes on screen."
+        },
+        "isBlackout": {
+          "type": "boolean",
+          "description": "Whether the stage display is currently blacked out."
+        },
+        "isClockMode": {
+          "type": "boolean",
+          "description": "Whether the display is showing wall-clock time instead of the timer."
+        },
+        "messageText": {
+          "type": "string",
+          "maxLength": 400,
+          "description": "Live stage message text sent to remote viewers."
+        },
+        "messageVisible": {
+          "type": "boolean",
+          "description": "Whether the stage message banner is currently visible."
+        },
+        "messageColor": {
+          "type": "string",
+          "maxLength": 24,
+          "description": "CSS hex color of the live stage message."
+        },
+        "messageFlash": {
+          "type": "boolean",
+          "description": "Whether the live stage message flashes."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the live room was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest state sync."
+        }
+      },
+      "required": [
+        "roomId",
+        "ownerId",
+        "listId",
+        "listName",
+        "title",
+        "isLive",
+        "showSchedule",
+        "status",
+        "activeTimerId",
+        "activeTimerName",
+        "activeTimerType",
+        "activeEndAction",
+        "cuedTimerId",
+        "cuedTimerName",
+        "durationSeconds",
+        "baseRemainingSeconds",
+        "baseElapsedSeconds",
+        "syncEpochMs",
+        "speed",
+        "alert1Seconds",
+        "alert1Color",
+        "alert1Flash",
+        "alert2Seconds",
+        "alert2Color",
+        "alert2Flash",
+        "isBlackout",
+        "isClockMode",
+        "messageText",
+        "messageVisible",
+        "messageColor",
+        "messageFlash",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LiveCue": {
+      "title": "LiveCue",
+      "description": "A single schedule item / cue synced inside a LiveRoom subcollection.",
+      "type": "object",
+      "properties": {
+        "cueId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Cue document identifier."
+        },
+        "roomId": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Parent LiveRoom ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Owner UID matching parent LiveRoom ownerId."
+        },
+        "order": {
+          "type": "number",
+          "description": "Zero-based display order in the schedule."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "description": "Cue title."
+        },
+        "durationSeconds": {
+          "type": "number",
+          "description": "Planned cue duration in seconds."
+        },
+        "type": {
+          "type": "string",
+          "enum": ["countdown", "count_up", "stopwatch", "digital_clock", "meeting_timer", "empty", "spacer", "count_down"],
+          "description": "Timer type for this cue."
+        },
+        "endAction": {
+          "type": "string",
+          "enum": ["stop", "count_up", "next_timer", "loop", "blackout", "none"],
+          "description": "End action for this cue."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["idle", "cued", "running", "paused", "completed", "overtime"],
+          "description": "Current status of this cue."
+        },
+        "startTime": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Optional formatted start time (HH:MM:SS)."
+        },
+        "endTime": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Optional formatted end time (HH:MM:SS)."
+        },
+        "scheduledStartTime": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Optional scheduled auto-start time."
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional cue notes visible on the schedule."
+        },
+        "colorTag": {
+          "type": "string",
+          "maxLength": 24,
+          "description": "Optional CSS color swatch for this cue."
+        },
+        "isPublicViewable": {
+          "type": "boolean",
+          "description": "True while the parent LiveRoom is actively live and sharing the schedule."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when cue was published."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest cue update."
+        }
+      },
+      "required": [
+        "cueId",
+        "roomId",
+        "ownerId",
+        "order",
+        "name",
+        "durationSeconds",
+        "type",
+        "endAction",
+        "status",
+        "startTime",
+        "endTime",
+        "scheduledStartTime",
+        "notes",
+        "colorTag",
+        "isPublicViewable",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/liveRooms/{roomId}": {
+      "schema": { "$ref": "#/entities/LiveRoom" },
+      "description": "Globally shareable live timer broadcast rooms. Public single-document get only while isLive is true; listing and writes strictly restricted to verified owner."
+    },
+    "/liveRooms/{roomId}/cues/{cueId}": {
+      "schema": { "$ref": "#/entities/LiveCue" },
+      "description": "Schedule cues synced to a LiveRoom. Readable by remote viewers with the room link while isPublicViewable is true; writes strictly restricted to verified parent room owner."
+    }
+  }
+}

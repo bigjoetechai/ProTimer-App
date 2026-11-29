@@ -85,8 +85,9 @@ export class CrossWindowBus {
     if (this.channel) {
       try {
         this.channel.postMessage(envelope);
+        return;
       } catch {
-        // Ignore BroadcastChannel error on file://
+        // Fall through to IPC / localStorage fallback on file:// or closed channel
       }
     }
 

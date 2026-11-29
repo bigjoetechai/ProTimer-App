@@ -191,18 +191,102 @@ export function getLocalIpAddresses(): string[] {
   return getLocalNetworkInterfaces().map((i) => i.address);
 }
 
-export function broadcastSse(data: unknown) {
-  const message = `data: ${JSON.stringify(data)}\n\n`;
-  for (const client of sseClients) {
+const MAX_SSE_CLIENTS = 100;
+const MAX_MJPEG_CLIENTS = 24;
+const MAX_SOCKET_BACKPRESSURE_BYTES = 512 * 1024;
+const EVICT_SOCKET_BACKPRESSURE_BYTES = 2 * 1024 * 1024;
+
+function isResponseStale(res: ServerResponse): boolean {
+  return !res || res.writableEnded || res.destroyed || Boolean(res.socket && res.socket.destroyed);
+}
+
+function removeSseClient(client: ServerResponse) {
+  sseClients.delete(client);
+  sseClientMeta.delete(client);
+}
+
+export function broadcastSse(
+  data: any,
+  options?: { skipMaster?: boolean; lightPayload?: unknown }
+) {
+  if (sseClients.size === 0) return;
+  const skipMaster = Boolean(options?.skipMaster);
+  let fullMessage: string | null = null;
+  let lightMessage: string | null = null;
+
+  for (const client of Array.from(sseClients)) {
+    if (isResponseStale(client)) {
+      removeSseClient(client);
+      continue;
+    }
+    const meta = sseClientMeta.get(client);
+    const role = meta?.role || 'master';
+    if (skipMaster && role === 'master') {
+      continue;
+    }
+
+    const queuedBytes = client.writableLength || 0;
+    if (queuedBytes > EVICT_SOCKET_BACKPRESSURE_BYTES) {
+      removeSseClient(client);
+      try {
+        client.end();
+      } catch {
+        // ignore
+      }
+      continue;
+    }
+    if (queuedBytes > MAX_SOCKET_BACKPRESSURE_BYTES && data?.type === 'STATE_UPDATE') {
+      continue;
+    }
+
+    let messageToSend: string;
+    if (options?.lightPayload && role !== 'lan_desktop' && role !== 'desktop') {
+      if (lightMessage === null) {
+        lightMessage = `data: ${JSON.stringify(options.lightPayload)}\n\n`;
+      }
+      messageToSend = lightMessage;
+    } else {
+      if (fullMessage === null) {
+        fullMessage = `data: ${JSON.stringify(data)}\n\n`;
+      }
+      messageToSend = fullMessage;
+    }
+
     try {
-      client.write(message);
+      client.write(messageToSend);
     } catch {
-      sseClients.delete(client);
+      removeSseClient(client);
     }
   }
 }
 
+// Keepalive ping every 25s to detect and clean up half-open/stalled Wi-Fi SSE sockets
+const sseKeepaliveTimer = setInterval(() => {
+  if (sseClients.size === 0) return;
+  for (const client of Array.from(sseClients)) {
+    if (isResponseStale(client) || (client.writableLength || 0) > EVICT_SOCKET_BACKPRESSURE_BYTES) {
+      removeSseClient(client);
+      try {
+        client.end();
+      } catch {
+        // ignore
+      }
+      continue;
+    }
+    try {
+      client.write(': keepalive\n\n');
+    } catch {
+      removeSseClient(client);
+    }
+  }
+}, 25_000);
+if (typeof sseKeepaliveTimer.unref === 'function') {
+  sseKeepaliveTimer.unref();
+}
+
 function writeMjpegFrame(res: ServerResponse, dataUrl: string): boolean {
+  if (isResponseStale(res)) return false;
+  if ((res.writableLength || 0) > MAX_SOCKET_BACKPRESSURE_BYTES) return false;
   const commaIdx = dataUrl.indexOf(',');
   if (commaIdx === -1) return false;
   const headerPart = dataUrl.slice(0, commaIdx);
@@ -210,10 +294,12 @@ function writeMjpegFrame(res: ServerResponse, dataUrl: string): boolean {
   const mimeMatch = headerPart.match(/^data:([^;]+);base64$/);
   const contentType = mimeMatch ? mimeMatch[1] : 'image/png';
   const buffer = Buffer.from(base64Part, 'base64');
+  const headerBuf = Buffer.from(
+    `--ndi_frame\r\nContent-Type: ${contentType}\r\nContent-Length: ${buffer.length}\r\n\r\n`,
+    'ascii'
+  );
 
-  res.write(`--ndi_frame\r\n`);
-  res.write(`Content-Type: ${contentType}\r\n`);
-  res.write(`Content-Length: ${buffer.length}\r\n\r\n`);
+  res.write(headerBuf);
   res.write(buffer);
   res.write(`\r\n`);
   return true;
@@ -228,8 +314,16 @@ function pushFrameToNdiClients(dataUrl: string, targetListId: string | null = nu
   const mimeMatch = headerPart.match(/^data:([^;]+);base64$/);
   const contentType = mimeMatch ? mimeMatch[1] : 'image/png';
   const buffer = Buffer.from(base64Part, 'base64');
+  const headerBuf = Buffer.from(
+    `--ndi_frame\r\nContent-Type: ${contentType}\r\nContent-Length: ${buffer.length}\r\n\r\n`,
+    'ascii'
+  );
 
-  for (const [res, meta] of ndiStreamClients.entries()) {
+  for (const [res, meta] of Array.from(ndiStreamClients.entries())) {
+    if (isResponseStale(res)) {
+      ndiStreamClients.delete(res);
+      continue;
+    }
     // Clients pinned to a specific listId only receive frames for that exact listId.
     // Clients with listId === null receive the primary / multi stream frame.
     if (targetListId !== null) {
@@ -238,10 +332,22 @@ function pushFrameToNdiClients(dataUrl: string, targetListId: string | null = nu
       if (meta.listId !== null) continue;
     }
 
+    const queuedBytes = res.writableLength || 0;
+    if (queuedBytes > EVICT_SOCKET_BACKPRESSURE_BYTES) {
+      ndiStreamClients.delete(res);
+      try {
+        res.end();
+      } catch {
+        // ignore
+      }
+      continue;
+    }
+    if (queuedBytes > MAX_SOCKET_BACKPRESSURE_BYTES) {
+      continue;
+    }
+
     try {
-      res.write(`--ndi_frame\r\n`);
-      res.write(`Content-Type: ${contentType}\r\n`);
-      res.write(`Content-Length: ${buffer.length}\r\n\r\n`);
+      res.write(headerBuf);
       res.write(buffer);
       res.write(`\r\n`);
     } catch {
@@ -550,6 +656,10 @@ export async function handleLanApi(req: IncomingMessage, res: ServerResponse): P
       sendJson(413, { success: false, error: 'Payload too large' });
       return true;
     }
+    let bgWasCached = false;
+    let logoWasCached = false;
+    let sseCues: any[] | undefined;
+
     if (body.state) {
       const prev = (state.masterState || {}) as Record<string, any>;
       const incoming = body.state as Record<string, any>;
@@ -565,15 +675,29 @@ export async function handleLanApi(req: IncomingMessage, res: ServerResponse): P
         return true;
       }
 
-      if (incoming.backgroundImageUrl === '__CACHED__') {
+      bgWasCached = incoming.backgroundImageUrl === '__CACHED__';
+      logoWasCached = incoming.logoImageUrl === '__CACHED__';
+      const rawIncomingCues = Array.isArray(incoming.listActiveCues)
+        ? incoming.listActiveCues
+        : null;
+      if (rawIncomingCues) {
+        sseCues = rawIncomingCues.map((cue: any) => ({
+          ...cue,
+          backgroundImageUrl:
+            cue.backgroundImageUrl === '__CACHED__' ? '__CACHED__' : cue.backgroundImageUrl,
+          logoImageUrl: cue.logoImageUrl === '__CACHED__' ? '__CACHED__' : cue.logoImageUrl,
+        }));
+      }
+
+      if (bgWasCached) {
         incoming.backgroundImageUrl = prev.backgroundImageUrl || '';
       }
-      if (incoming.logoImageUrl === '__CACHED__') {
+      if (logoWasCached) {
         incoming.logoImageUrl = prev.logoImageUrl || '';
       }
-      if (Array.isArray(incoming.listActiveCues) && Array.isArray(prev.listActiveCues)) {
+      if (rawIncomingCues && Array.isArray(prev.listActiveCues)) {
         const prevMap = new Map(prev.listActiveCues.map((c: any) => [c.listId, c]));
-        incoming.listActiveCues = incoming.listActiveCues.map((cue: any) => {
+        incoming.listActiveCues = rawIncomingCues.map((cue: any) => {
           const oldCue = prevMap.get(cue.listId) as any;
           return {
             ...cue,
@@ -598,10 +722,21 @@ export async function handleLanApi(req: IncomingMessage, res: ServerResponse): P
           incoming.preferences.listBackgroundImages = prev.preferences.listBackgroundImages;
         }
         if (
+          (!incoming.preferences.listLogoImages ||
+            Object.keys(incoming.preferences.listLogoImages).length === 0) &&
+          prev.preferences.listLogoImages &&
+          Object.keys(prev.preferences.listLogoImages).length > 0
+        ) {
+          incoming.preferences.listLogoImages = prev.preferences.listLogoImages;
+        }
+        if (
           !incoming.preferences.backgroundImageDataUrl &&
           prev.preferences.backgroundImageDataUrl
         ) {
           incoming.preferences.backgroundImageDataUrl = prev.preferences.backgroundImageDataUrl;
+        }
+        if (!incoming.preferences.logoImageDataUrl && prev.preferences.logoImageDataUrl) {
+          incoming.preferences.logoImageDataUrl = prev.preferences.logoImageDataUrl;
         }
       }
       state.masterState = incoming;
@@ -610,13 +745,49 @@ export async function handleLanApi(req: IncomingMessage, res: ServerResponse): P
       state.timers = body.timers;
     }
 
-    // Broadcast update to all connected SSE clients (mobile devices & displays)
-    broadcastSse({
-      type: 'STATE_UPDATE',
-      state: state.masterState,
-      timers: state.timers,
-      timestamp: Date.now(),
-    });
+    // Broadcast slim update to connected remote/display SSE clients (never echo megabytes back to master)
+    if (state.masterState) {
+      const ms = state.masterState as Record<string, any>;
+      const slimPrefs = ms.preferences
+        ? {
+            ...ms.preferences,
+            backgroundImageDataUrl: '',
+            logoImageDataUrl: '',
+            listBackgroundImages: {},
+            listLogoImages: {},
+          }
+        : undefined;
+      const sseDesktopState: Record<string, any> = {
+        ...ms,
+        backgroundImageUrl: bgWasCached ? '__CACHED__' : ms.backgroundImageUrl,
+        logoImageUrl: logoWasCached ? '__CACHED__' : ms.logoImageUrl,
+        listActiveCues: sseCues || ms.listActiveCues,
+        preferences: slimPrefs,
+      };
+      const {
+        fullLists: _omitFullLists,
+        allTimers: _omitAllTimers,
+        runLogs: _omitRunLogs,
+        ...sseLightState
+      } = sseDesktopState;
+
+      const ts = ms.timestamp || Date.now();
+      broadcastSse(
+        {
+          type: 'STATE_UPDATE',
+          state: sseDesktopState,
+          timestamp: ts,
+        },
+        {
+          skipMaster: true,
+          lightPayload: {
+            type: 'STATE_UPDATE',
+            state: sseLightState,
+            timestamp: ts,
+          },
+        }
+      );
+    }
 
     sendJson(200, { success: true });
     return true;
@@ -639,6 +810,18 @@ export async function handleLanApi(req: IncomingMessage, res: ServerResponse): P
 
   // 6. GET /api/lan/stream (Server-Sent Events for real-time live push)
   if (pathname === '/api/lan/stream' && method === 'GET') {
+    if (sseClients.size >= MAX_SSE_CLIENTS) {
+      for (const existing of Array.from(sseClients)) {
+        if (isResponseStale(existing)) {
+          removeSseClient(existing);
+        }
+      }
+      if (sseClients.size >= MAX_SSE_CLIENTS) {
+        sendJson(503, { error: 'Too many active LAN stream connections' });
+        return true;
+      }
+    }
+
     const queryStr = url.includes('?') ? url.split('?')[1] : '';
     const params = new URLSearchParams(queryStr);
     const clientListId = params.get('listId') || '';
@@ -650,15 +833,39 @@ export async function handleLanApi(req: IncomingMessage, res: ServerResponse): P
       Connection: 'keep-alive',
       'Access-Control-Allow-Origin': '*',
     });
+    if (typeof res.flushHeaders === 'function') {
+      try {
+        res.flushHeaders();
+      } catch {
+        // ignore
+      }
+    }
 
-    res.write(`data: ${JSON.stringify({ type: 'CONNECTED', state: state.masterState, timers: state.timers })}\n\n`);
+    // Master only listens for COMMAND_DISPATCHED — don't send multi-MB masterState back to master
+    const initialFrame =
+      clientRole === 'master'
+        ? { type: 'CONNECTED', role: 'master', timestamp: Date.now() }
+        : {
+            type: 'CONNECTED',
+            state: state.masterState,
+            timers: state.timers,
+            timestamp: Date.now(),
+          };
+    try {
+      res.write(`data: ${JSON.stringify(initialFrame)}\n\n`);
+    } catch {
+      return true;
+    }
+
     sseClients.add(res);
     sseClientMeta.set(res, { listId: clientListId, role: clientRole });
 
-    req.on('close', () => {
-      sseClients.delete(res);
-      sseClientMeta.delete(res);
-    });
+    const cleanup = () => {
+      removeSseClient(res);
+    };
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+    res.on('error', cleanup);
     return true;
   }
 
@@ -1095,6 +1302,18 @@ export async function handleLanApi(req: IncomingMessage, res: ServerResponse): P
 
   // 13. GET /api/lan/ndi/mjpeg (Live continuous network video stream for OBS / vMix / VLC / Remote Capture)
   if (pathname === '/api/lan/ndi/mjpeg' && method === 'GET') {
+    if (ndiStreamClients.size >= MAX_MJPEG_CLIENTS) {
+      for (const existing of Array.from(ndiStreamClients.keys())) {
+        if (isResponseStale(existing)) {
+          ndiStreamClients.delete(existing);
+        }
+      }
+      if (ndiStreamClients.size >= MAX_MJPEG_CLIENTS) {
+        sendJson(503, { error: 'Too many active NDI MJPEG stream connections' });
+        return true;
+      }
+    }
+
     const queryStr = url.includes('?') ? url.split('?')[1] : '';
     const params = new URLSearchParams(queryStr);
     const reqListId = params.get('listId') || null;
@@ -1136,9 +1355,12 @@ export async function handleLanApi(req: IncomingMessage, res: ServerResponse): P
       }
     }
 
-    req.on('close', () => {
+    const cleanupMjpeg = () => {
       ndiStreamClients.delete(res);
-    });
+    };
+    req.on('close', cleanupMjpeg);
+    res.on('close', cleanupMjpeg);
+    res.on('error', cleanupMjpeg);
     return true;
   }
 

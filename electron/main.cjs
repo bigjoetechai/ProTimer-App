@@ -4,7 +4,7 @@
  * Application Identity:
  * - Application Name: ProTimer
  * - Application ID: com.protimer.desktop
- * - Version: 3.0.2 (read dynamically from package.json)
+ * - Version: 3.0.4 (read dynamically from package.json)
  *
  * Implements:
  * 1. Single-Instance Lock & Windows Application User Model ID (`com.protimer.desktop`).
@@ -27,7 +27,7 @@
  *    `protimer-user-data.backup.json`) preserved across restarts, updates, and uninstalls.
  */
 
-const { app, BrowserWindow, screen, ipcMain, session, nativeImage, dialog, shell } = require('electron');
+const { app, BrowserWindow, screen, ipcMain, session, nativeImage, dialog, shell, powerSaveBlocker } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
@@ -69,6 +69,38 @@ try {
 app.setName(APP_NAME);
 if (process.platform === 'win32') {
   app.setAppUserModelId(APP_ID);
+}
+
+// Prevent Chromium from throttling timers, animations, or hidden/occluded display windows
+// during multi-hour live church & broadcast events.
+try {
+  app.commandLine.appendSwitch('disable-background-timer-throttling');
+  app.commandLine.appendSwitch('disable-renderer-backgrounding');
+  app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+} catch {
+  // Ignore if commandLine switches cannot be appended
+}
+
+let displayPowerSaveBlockerId = null;
+function startDisplayPowerSaveBlocker() {
+  try {
+    if (displayPowerSaveBlockerId === null || !powerSaveBlocker.isStarted(displayPowerSaveBlockerId)) {
+      displayPowerSaveBlockerId = powerSaveBlocker.start('prevent-display-sleep');
+    }
+  } catch (err) {
+    console.warn('[PowerSaveBlocker] Could not start prevent-display-sleep:', err && err.message);
+  }
+}
+
+function stopDisplayPowerSaveBlocker() {
+  try {
+    if (displayPowerSaveBlockerId !== null && powerSaveBlocker.isStarted(displayPowerSaveBlockerId)) {
+      powerSaveBlocker.stop(displayPowerSaveBlockerId);
+    }
+  } catch {
+    // Ignore stop error
+  }
+  displayPowerSaveBlockerId = null;
 }
 
 // =============================================================================
@@ -181,7 +213,18 @@ function getEmbeddedControlPagesCountByList() {
   return { mobileByList, desktopByList, totalByList };
 }
 
+const MAX_EMBEDDED_SSE_CLIENTS = 100;
+const MAX_EMBEDDED_MJPEG_CLIENTS = 24;
+const MAX_SOCKET_BACKPRESSURE_BYTES = 512 * 1024;
+const EVICT_SOCKET_BACKPRESSURE_BYTES = 2 * 1024 * 1024;
+
+function isResponseStale(res) {
+  return !res || res.writableEnded || res.destroyed || Boolean(res.socket && res.socket.destroyed);
+}
+
 function writeEmbeddedMjpegFrame(res, dataUrl) {
+  if (isResponseStale(res)) return false;
+  if ((res.writableLength || 0) > MAX_SOCKET_BACKPRESSURE_BYTES) return false;
   const commaIdx = dataUrl.indexOf(',');
   if (commaIdx === -1) return false;
   const headerPart = dataUrl.slice(0, commaIdx);
@@ -190,9 +233,11 @@ function writeEmbeddedMjpegFrame(res, dataUrl) {
   const contentType = mimeMatch ? mimeMatch[1] : 'image/png';
   const buffer = Buffer.from(base64Part, 'base64');
 
-  res.write('--ndi_frame\r\n');
-  res.write(`Content-Type: ${contentType}\r\n`);
-  res.write(`Content-Length: ${buffer.length}\r\n\r\n`);
+  const headerBuf = Buffer.from(
+    `--ndi_frame\r\nContent-Type: ${contentType}\r\nContent-Length: ${buffer.length}\r\n\r\n`,
+    'ascii'
+  );
+  res.write(headerBuf);
   res.write(buffer);
   res.write('\r\n');
   return true;
@@ -207,18 +252,39 @@ function pushFrameToEmbeddedNdiClients(dataUrl, targetListId = null) {
   const mimeMatch = headerPart.match(/^data:([^;]+);base64$/);
   const contentType = mimeMatch ? mimeMatch[1] : 'image/png';
   const buffer = Buffer.from(base64Part, 'base64');
+  const headerBuf = Buffer.from(
+    `--ndi_frame\r\nContent-Type: ${contentType}\r\nContent-Length: ${buffer.length}\r\n\r\n`,
+    'ascii'
+  );
 
-  for (const [res, meta] of ndiStreamClients.entries()) {
+  for (const [res, meta] of Array.from(ndiStreamClients.entries())) {
+    if (isResponseStale(res)) {
+      ndiStreamClients.delete(res);
+      continue;
+    }
     if (targetListId !== null) {
       if (meta.listId !== targetListId) continue;
     } else {
       if (meta.listId !== null) continue;
     }
 
+    const queuedBytes = res.writableLength || 0;
+    if (queuedBytes > EVICT_SOCKET_BACKPRESSURE_BYTES) {
+      ndiStreamClients.delete(res);
+      try {
+        res.end();
+      } catch {
+        // ignore
+      }
+      continue;
+    }
+    // Drop frame for slow MJPEG receiver instead of accumulating gigabytes in RAM
+    if (queuedBytes > MAX_SOCKET_BACKPRESSURE_BYTES) {
+      continue;
+    }
+
     try {
-      res.write('--ndi_frame\r\n');
-      res.write(`Content-Type: ${contentType}\r\n`);
-      res.write(`Content-Length: ${buffer.length}\r\n\r\n`);
+      res.write(headerBuf);
       res.write(buffer);
       res.write('\r\n');
     } catch {
@@ -288,15 +354,88 @@ function getLocalIpAddresses() {
   return getLocalNetworkInterfaces().map((i) => i.address);
 }
 
-function broadcastSse(data) {
-  const message = `data: ${JSON.stringify(data)}\n\n`;
-  for (const client of sseClients) {
+function removeEmbeddedSseClient(client) {
+  sseClients.delete(client);
+  sseClientMeta.delete(client);
+}
+
+function broadcastSse(data, options = {}) {
+  if (sseClients.size === 0) return;
+  const skipMaster = Boolean(options && options.skipMaster);
+  let fullMessage = null;
+  let lightMessage = null;
+
+  for (const client of Array.from(sseClients)) {
+    if (isResponseStale(client)) {
+      removeEmbeddedSseClient(client);
+      continue;
+    }
+    const meta = sseClientMeta.get(client);
+    const role = (meta && meta.role) || 'master';
+    if (skipMaster && role === 'master') {
+      continue;
+    }
+
+    const queuedBytes = client.writableLength || 0;
+    if (queuedBytes > EVICT_SOCKET_BACKPRESSURE_BYTES) {
+      removeEmbeddedSseClient(client);
+      try {
+        client.end();
+      } catch {
+        // ignore
+      }
+      continue;
+    }
+    if (queuedBytes > MAX_SOCKET_BACKPRESSURE_BYTES) {
+      // Backpressure guard: skip routine tick for slow/stalled Wi-Fi client
+      if (data && data.type === 'STATE_UPDATE') {
+        continue;
+      }
+    }
+
+    let messageToSend;
+    if (options && options.lightPayload && role !== 'lan_desktop' && role !== 'desktop') {
+      if (lightMessage === null) {
+        lightMessage = `data: ${JSON.stringify(options.lightPayload)}\n\n`;
+      }
+      messageToSend = lightMessage;
+    } else {
+      if (fullMessage === null) {
+        fullMessage = `data: ${JSON.stringify(data)}\n\n`;
+      }
+      messageToSend = fullMessage;
+    }
+
     try {
-      client.write(message);
+      client.write(messageToSend);
     } catch {
-      sseClients.delete(client);
+      removeEmbeddedSseClient(client);
     }
   }
+}
+
+// Keepalive ping every 25s to detect and prune half-open/stalled Wi-Fi SSE sockets
+let embeddedSseKeepaliveTimer = setInterval(() => {
+  if (sseClients.size === 0) return;
+  for (const client of Array.from(sseClients)) {
+    if (isResponseStale(client) || (client.writableLength || 0) > EVICT_SOCKET_BACKPRESSURE_BYTES) {
+      removeEmbeddedSseClient(client);
+      try {
+        client.end();
+      } catch {
+        // ignore
+      }
+      continue;
+    }
+    try {
+      client.write(': keepalive\n\n');
+    } catch {
+      removeEmbeddedSseClient(client);
+    }
+  }
+}, 25000);
+if (embeddedSseKeepaliveTimer && typeof embeddedSseKeepaliveTimer.unref === 'function') {
+  embeddedSseKeepaliveTimer.unref();
 }
 
 const EMBEDDED_MAX_BODY_BYTES = 256 * 1024;
@@ -580,23 +719,62 @@ function handleEmbeddedLanApi(req, res) {
 
   if (pathname === '/api/lan/state' && method === 'POST') {
     readBody(EMBEDDED_MAX_MEDIA_BYTES).then((body) => {
+      if (body.__payloadTooLarge) {
+        sendJson(413, { success: false, error: 'Payload too large' });
+        return;
+      }
       const incoming = body.state;
       const prev = lanState.masterState;
       if (incoming) {
-        if (!prev || !prev.timestamp || !incoming.timestamp || incoming.timestamp >= prev.timestamp) {
-          if (incoming.backgroundImageUrl === '__CACHED__') {
+        if (
+          !prev ||
+          !prev.timestamp ||
+          !incoming.timestamp ||
+          incoming.timestamp >= prev.timestamp ||
+          prev.timestamp - incoming.timestamp > 10000
+        ) {
+          // Track which images actually changed on this frame so routine SSE ticks never re-serialize megabytes of base64
+          const bgWasCached = incoming.backgroundImageUrl === '__CACHED__';
+          const logoWasCached = incoming.logoImageUrl === '__CACHED__';
+          const rawIncomingCues = Array.isArray(incoming.listActiveCues)
+            ? incoming.listActiveCues
+            : null;
+          const prevCueMap = new Map(
+            Array.isArray(prev?.listActiveCues)
+              ? prev.listActiveCues.map((c) => [c.listId, c])
+              : []
+          );
+
+          const sseCues = rawIncomingCues
+            ? rawIncomingCues.map((cue) => ({
+                ...cue,
+                backgroundImageUrl:
+                  cue.backgroundImageUrl === '__CACHED__' ? '__CACHED__' : cue.backgroundImageUrl,
+                logoImageUrl:
+                  cue.logoImageUrl === '__CACHED__' ? '__CACHED__' : cue.logoImageUrl,
+              }))
+            : undefined;
+
+          if (bgWasCached) {
             incoming.backgroundImageUrl = prev?.backgroundImageUrl || undefined;
           }
-          if (incoming.logoImageUrl === '__CACHED__') {
+          if (logoWasCached) {
             incoming.logoImageUrl = prev?.logoImageUrl || undefined;
           }
-          if (Array.isArray(incoming.listActiveCues) && Array.isArray(prev?.listActiveCues)) {
-            incoming.listActiveCues = incoming.listActiveCues.map((cue) => {
-              if (cue.backgroundImageUrl === '__CACHED__') {
-                const prevCue = prev.listActiveCues.find((c) => c.listId === cue.listId);
-                return { ...cue, backgroundImageUrl: prevCue?.backgroundImageUrl || undefined };
-              }
-              return cue;
+          if (rawIncomingCues && prevCueMap.size > 0) {
+            incoming.listActiveCues = rawIncomingCues.map((cue) => {
+              const prevCue = prevCueMap.get(cue.listId);
+              return {
+                ...cue,
+                backgroundImageUrl:
+                  cue.backgroundImageUrl === '__CACHED__'
+                    ? prevCue?.backgroundImageUrl || undefined
+                    : cue.backgroundImageUrl,
+                logoImageUrl:
+                  cue.logoImageUrl === '__CACHED__'
+                    ? prevCue?.logoImageUrl || undefined
+                    : cue.logoImageUrl,
+              };
             });
           }
           if (incoming.preferences && prev?.preferences) {
@@ -608,18 +786,68 @@ function handleEmbeddedLanApi(req, res) {
             ) {
               incoming.preferences.listBackgroundImages = prev.preferences.listBackgroundImages;
             }
+            if (
+              (!incoming.preferences.listLogoImages ||
+                Object.keys(incoming.preferences.listLogoImages).length === 0) &&
+              prev.preferences.listLogoImages &&
+              Object.keys(prev.preferences.listLogoImages).length > 0
+            ) {
+              incoming.preferences.listLogoImages = prev.preferences.listLogoImages;
+            }
             if (!incoming.preferences.backgroundImageDataUrl && prev.preferences.backgroundImageDataUrl) {
               incoming.preferences.backgroundImageDataUrl = prev.preferences.backgroundImageDataUrl;
             }
+            if (!incoming.preferences.logoImageDataUrl && prev.preferences.logoImageDataUrl) {
+              incoming.preferences.logoImageDataUrl = prev.preferences.logoImageDataUrl;
+            }
           }
+
           lanState.masterState = incoming;
           if (Array.isArray(body.timers)) lanState.timers = body.timers;
-          broadcastSse({
-            type: 'STATE_UPDATE',
-            state: lanState.masterState,
-            timers: lanState.timers,
-            timestamp: incoming.timestamp || Date.now(),
-          });
+
+          // Build slim SSE payloads: keep __CACHED__ placeholders for unchanged base64 images
+          // and omit heavy desktop-only arrays (fullLists, allTimers, runLogs) for lightweight displays/mobile
+          const slimPrefs = incoming.preferences
+            ? {
+                ...incoming.preferences,
+                backgroundImageDataUrl: '',
+                logoImageDataUrl: '',
+                listBackgroundImages: {},
+                listLogoImages: {},
+              }
+            : undefined;
+
+          const sseDesktopState = {
+            ...incoming,
+            backgroundImageUrl: bgWasCached ? '__CACHED__' : incoming.backgroundImageUrl,
+            logoImageUrl: logoWasCached ? '__CACHED__' : incoming.logoImageUrl,
+            listActiveCues: sseCues || incoming.listActiveCues,
+            preferences: slimPrefs,
+          };
+
+          const {
+            fullLists: _omitFullLists,
+            allTimers: _omitAllTimers,
+            runLogs: _omitRunLogs,
+            ...sseLightState
+          } = sseDesktopState;
+
+          const ts = incoming.timestamp || Date.now();
+          broadcastSse(
+            {
+              type: 'STATE_UPDATE',
+              state: sseDesktopState,
+              timestamp: ts,
+            },
+            {
+              skipMaster: true,
+              lightPayload: {
+                type: 'STATE_UPDATE',
+                state: sseLightState,
+                timestamp: ts,
+              },
+            }
+          );
         }
       }
       sendJson(200, { success: true });
@@ -642,6 +870,19 @@ function handleEmbeddedLanApi(req, res) {
   }
 
   if (pathname === '/api/lan/stream' && method === 'GET') {
+    if (sseClients.size >= MAX_EMBEDDED_SSE_CLIENTS) {
+      // Prune stale clients before rejecting
+      for (const existing of Array.from(sseClients)) {
+        if (isResponseStale(existing)) {
+          removeEmbeddedSseClient(existing);
+        }
+      }
+      if (sseClients.size >= MAX_EMBEDDED_SSE_CLIENTS) {
+        sendJson(503, { error: 'Too many active LAN stream connections' });
+        return true;
+      }
+    }
+
     const queryStr = url.includes('?') ? url.split('?')[1] : '';
     const params = new URLSearchParams(queryStr);
     const clientListId = params.get('listId') || '';
@@ -653,19 +894,38 @@ function handleEmbeddedLanApi(req, res) {
       Connection: 'keep-alive',
       'Access-Control-Allow-Origin': '*',
     });
-    res.write(
-      `data: ${JSON.stringify({
-        type: 'CONNECTED',
-        state: lanState.masterState,
-        timers: lanState.timers,
-      })}\n\n`
-    );
+    if (typeof res.flushHeaders === 'function') {
+      try {
+        res.flushHeaders();
+      } catch {
+        // ignore
+      }
+    }
+
+    // Master only listens for COMMAND_DISPATCHED — don't send multi-MB masterState back to master
+    const initialFrame =
+      clientRole === 'master'
+        ? { type: 'CONNECTED', role: 'master', timestamp: Date.now() }
+        : {
+            type: 'CONNECTED',
+            state: lanState.masterState,
+            timers: lanState.timers,
+            timestamp: Date.now(),
+          };
+    try {
+      res.write(`data: ${JSON.stringify(initialFrame)}\n\n`);
+    } catch {
+      return true;
+    }
+
     sseClients.add(res);
     sseClientMeta.set(res, { listId: clientListId, role: clientRole });
-    req.on('close', () => {
-      sseClients.delete(res);
-      sseClientMeta.delete(res);
-    });
+    const cleanup = () => {
+      removeEmbeddedSseClient(res);
+    };
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+    res.on('error', cleanup);
     return true;
   }
 
@@ -989,7 +1249,9 @@ function handleEmbeddedLanApi(req, res) {
     (pathname === '/api/lan/ndi/frame' || pathname === '/api/lan/ndi/frame.png') &&
     method === 'GET'
   ) {
-    const reqListId = parsedUrl.searchParams.get('listId') || '';
+    const queryStr = url.includes('?') ? url.split('?')[1] : '';
+    const params = new URLSearchParams(queryStr);
+    const reqListId = params.get('listId') || '';
     let chosenDataUrl = null;
     let chosenSourceName = lanState.ndiStream.sourceName;
 
@@ -1032,8 +1294,22 @@ function handleEmbeddedLanApi(req, res) {
 
   // GET /api/lan/ndi/mjpeg
   if (pathname === '/api/lan/ndi/mjpeg' && method === 'GET') {
-    const reqListId = parsedUrl.searchParams.get('listId') || null;
-    const rawMode = parsedUrl.searchParams.get('mode');
+    if (ndiStreamClients.size >= MAX_EMBEDDED_MJPEG_CLIENTS) {
+      for (const existing of Array.from(ndiStreamClients.keys())) {
+        if (isResponseStale(existing)) {
+          ndiStreamClients.delete(existing);
+        }
+      }
+      if (ndiStreamClients.size >= MAX_EMBEDDED_MJPEG_CLIENTS) {
+        sendJson(503, { error: 'Too many active NDI MJPEG stream connections' });
+        return true;
+      }
+    }
+
+    const queryStr = url.includes('?') ? url.split('?')[1] : '';
+    const params = new URLSearchParams(queryStr);
+    const reqListId = params.get('listId') || null;
+    const rawMode = params.get('mode');
     const reqMode = rawMode === 'multi' ? 'multi' : rawMode === 'single' ? 'single' : null;
     const headerSourceName = reqListId
       ? lanState.ndiStream.sourceNamesByList?.[reqListId] || `ProTimer (${reqListId})`
@@ -1068,9 +1344,12 @@ function handleEmbeddedLanApi(req, res) {
       }
     }
 
-    req.on('close', () => {
+    const cleanupMjpeg = () => {
       ndiStreamClients.delete(res);
-    });
+    };
+    req.on('close', cleanupMjpeg);
+    res.on('close', cleanupMjpeg);
+    res.on('error', cleanupMjpeg);
     return true;
   }
 
@@ -1288,43 +1567,57 @@ function readPersistentUserData() {
   return null;
 }
 
-function writePersistentUserData(data) {
-  if (!data || typeof data !== 'object') return false;
+let userDataWriteQueue = Promise.resolve();
+let pendingUserDataPayload = null;
+let userDataWriteInFlight = false;
+
+async function flushPendingUserDataWrite() {
+  if (userDataWriteInFlight) return true;
+  userDataWriteInFlight = true;
   try {
-    const userDataDir = path.dirname(getUserDataFilePath());
-    if (!fs.existsSync(userDataDir)) {
-      fs.mkdirSync(userDataDir, { recursive: true });
-    }
-
-    const mainFile = getUserDataFilePath();
-    const backupFile = getUserDataBackupFilePath();
-
-    // Rotate previous valid save to .backup.json
-    if (fs.existsSync(mainFile)) {
+    while (pendingUserDataPayload) {
+      const data = pendingUserDataPayload;
+      pendingUserDataPayload = null;
       try {
-        fs.copyFileSync(mainFile, backupFile);
-      } catch {
-        // Ignore backup copy warning
+        const mainFile = getUserDataFilePath();
+        const backupFile = getUserDataBackupFilePath();
+        const tmpFile = `${mainFile}.tmp`;
+        const userDataDir = path.dirname(mainFile);
+
+        await fs.promises.mkdir(userDataDir, { recursive: true });
+
+        // Rotate previous valid save to .backup.json asynchronously
+        try {
+          await fs.promises.copyFile(mainFile, backupFile);
+        } catch {
+          // Ignore if mainFile does not exist yet
+        }
+
+        const serialized = JSON.stringify({
+          version: APP_VERSION,
+          appId: APP_ID,
+          ...data,
+          updatedAt: Date.now(),
+        });
+
+        await fs.promises.writeFile(tmpFile, serialized, 'utf8');
+        await fs.promises.rename(tmpFile, mainFile);
+      } catch (err) {
+        console.warn('Could not write protimer-user-data.json:', err);
       }
     }
-
-    const serialized = JSON.stringify(
-      {
-        version: APP_VERSION,
-        appId: APP_ID,
-        ...data,
-        updatedAt: Date.now(),
-      },
-      null,
-      2
-    );
-
-    fs.writeFileSync(mainFile, serialized, 'utf8');
     return true;
-  } catch (err) {
-    console.warn('Could not write protimer-user-data.json:', err);
-    return false;
+  } finally {
+    userDataWriteInFlight = false;
   }
+}
+
+function writePersistentUserData(data) {
+  if (!data || typeof data !== 'object') return Promise.resolve(false);
+  // Coalesce rapid updates so only the latest snapshot is written to disk without blocking the event loop
+  pendingUserDataPayload = data;
+  userDataWriteQueue = userDataWriteQueue.then(() => flushPendingUserDataWrite());
+  return userDataWriteQueue;
 }
 
 function loadWindowState() {
@@ -1663,6 +1956,80 @@ function notifyWindowStateChanged() {
 }
 
 // =============================================================================
+// AUTOMATIC RENDERER CRASH / BLANK-SCREEN RECOVERY
+// =============================================================================
+
+function attachWindowRecovery(win, label, getReloadUrl, options = {}) {
+  if (!win || win.isDestroyed()) return;
+  let crashTimestamps = [];
+  let unresponsiveTimer = null;
+
+  const attemptSafeReload = (reason) => {
+    if (!win || win.isDestroyed()) return;
+    const now = Date.now();
+    crashTimestamps = crashTimestamps.filter((t) => now - t < 60000);
+    if (crashTimestamps.length >= 5) {
+      console.error(`[Recovery] ${label} hit crash circuit-breaker (${reason}); skipping auto-reload.`);
+      return;
+    }
+    crashTimestamps.push(now);
+    console.warn(`[Recovery] Auto-recovering ${label} after ${reason}...`);
+    setTimeout(() => {
+      if (!win || win.isDestroyed()) return;
+      try {
+        const targetUrl = typeof getReloadUrl === 'function' ? getReloadUrl() : null;
+        if (targetUrl) {
+          win.loadURL(targetUrl).catch(() => {});
+        } else {
+          win.webContents.reloadIgnoringCache();
+        }
+        if (options.restoreFullscreen) {
+          win.once('did-finish-load', () => {
+            if (win && !win.isDestroyed()) {
+              win.setFullScreen(true);
+              win.show();
+            }
+          });
+        }
+      } catch (err) {
+        console.warn(`[Recovery] Reload failed for ${label}:`, err && err.message);
+      }
+    }, 350);
+  };
+
+  win.webContents.on('render-process-gone', (_event, details) => {
+    const reason = (details && details.reason) || 'unknown';
+    if (reason === 'clean-exit') return;
+    attemptSafeReload(`render-process-gone:${reason}`);
+  });
+
+  win.on('unresponsive', () => {
+    if (unresponsiveTimer) clearTimeout(unresponsiveTimer);
+    console.warn(`[Recovery] ${label} became unresponsive; watching for recovery...`);
+    unresponsiveTimer = setTimeout(() => {
+      unresponsiveTimer = null;
+      if (win && !win.isDestroyed()) {
+        attemptSafeReload('unresponsive-timeout');
+      }
+    }, 10000);
+  });
+
+  win.on('responsive', () => {
+    if (unresponsiveTimer) {
+      clearTimeout(unresponsiveTimer);
+      unresponsiveTimer = null;
+    }
+  });
+
+  win.on('closed', () => {
+    if (unresponsiveTimer) {
+      clearTimeout(unresponsiveTimer);
+      unresponsiveTimer = null;
+    }
+  });
+}
+
+// =============================================================================
 // MAIN APPLICATION WINDOW
 // =============================================================================
 
@@ -1690,6 +2057,7 @@ function createMainWindow() {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
+      backgroundThrottling: false,
     },
   });
 
@@ -1748,10 +2116,12 @@ function createMainWindow() {
         preload: path.join(__dirname, 'preload.cjs'),
         contextIsolation: true,
         nodeIntegration: false,
+        backgroundThrottling: false,
       },
     });
 
     secondaryWindows.add(childWin);
+    attachWindowRecovery(childWin, 'SecondaryDisplayWindow', () => url);
     childWin.loadURL(url);
     childWin.on('closed', () => {
       secondaryWindows.delete(childWin);
@@ -1761,6 +2131,7 @@ function createMainWindow() {
   });
 
   const url = getBaseUrl();
+  attachWindowRecovery(mainWindow, 'MainConsoleWindow', () => getBaseUrl());
   mainWindow.loadURL(url);
 
   mainWindow.once('ready-to-show', () => {
@@ -1940,6 +2311,7 @@ function openPreviewWindow() {
   previewWindow.on('blur', () => applyAlwaysOnTopOverlap(previewWindow));
   previewWindow.on('show', () => applyAlwaysOnTopOverlap(previewWindow));
 
+  attachWindowRecovery(previewWindow, 'PreviewWindow', () => previewUrl);
   previewWindow.loadURL(previewUrl);
 
   previewWindow.on('closed', () => {
@@ -2029,6 +2401,7 @@ function openMultiPreviewWindow() {
   multiPreviewWindow.on('blur', () => applyAlwaysOnTopOverlap(multiPreviewWindow));
   multiPreviewWindow.on('show', () => applyAlwaysOnTopOverlap(multiPreviewWindow));
 
+  attachWindowRecovery(multiPreviewWindow, 'MultiPreviewWindow', () => multiPreviewUrl);
   multiPreviewWindow.loadURL(multiPreviewUrl);
 
   multiPreviewWindow.on('closed', () => {
@@ -2136,6 +2509,7 @@ function openPresenterWindow() {
   presenterWindow.on('blur', () => applyAlwaysOnTopOverlap(presenterWindow));
   presenterWindow.on('show', () => applyAlwaysOnTopOverlap(presenterWindow));
 
+  attachWindowRecovery(presenterWindow, 'PresenterWindow', () => presenterUrl);
   presenterWindow.loadURL(presenterUrl);
 
   presenterWindow.on('closed', () => {
@@ -2247,6 +2621,9 @@ function openFullscreenOutput(monitorId, displayTarget = 'fullscreen', listId = 
     }
   });
 
+  attachWindowRecovery(win, `FullscreenOutput(${key})`, () => outputUrl, {
+    restoreFullscreen: true,
+  });
   win.loadURL(outputUrl);
 
   win.on('closed', () => {
@@ -2351,6 +2728,9 @@ function openMultiFullscreenOutput(monitorId) {
     }
   });
 
+  attachWindowRecovery(multiOutputWindow, 'MultiFullscreenOutput', () => outputUrl, {
+    restoreFullscreen: true,
+  });
   multiOutputWindow.loadURL(outputUrl);
 
   multiOutputWindow.on('closed', () => {
@@ -2957,6 +3337,12 @@ function cleanupResourcesBeforeInstall() {
     // Ignore embedded server close errors
   }
 
+  stopDisplayPowerSaveBlocker();
+  if (embeddedSseKeepaliveTimer) {
+    clearInterval(embeddedSseKeepaliveTimer);
+    embeddedSseKeepaliveTimer = null;
+  }
+
   const windowsToClose = [
     previewWindow,
     multiPreviewWindow,
@@ -2964,12 +3350,12 @@ function cleanupResourcesBeforeInstall() {
     outputWindow,
     multiOutputWindow,
     ndiOffscreenWindow,
-    ...Array.from(outputWindowsByList.values()),
+    ...Array.from(outputWindowsByList.values()).map((entry) => entry && entry.win),
     ...Array.from(secondaryWindows),
   ];
   for (const win of windowsToClose) {
     try {
-      if (win && !win.isDestroyed()) {
+      if (win && typeof win.isDestroyed === 'function' && !win.isDestroyed()) {
         win.destroy();
       }
     } catch {
@@ -3192,6 +3578,15 @@ function setupAutoUpdater() {
           source: 'electron-updater',
         });
 
+        // Never interrupt a live church/stage event with a blocking modal dialog while a timer is running
+        const isLiveTimerActive =
+          lanState.masterState &&
+          (lanState.masterState.status === 'running' ||
+            lanState.masterState.status === 'overtime');
+        if (isLiveTimerActive) {
+          return;
+        }
+
         try {
           const dialogOpts = {
             type: 'info',
@@ -3337,9 +3732,36 @@ app.whenReady().then(async () => {
     // Ignore permission handler errors
   }
 
+  startDisplayPowerSaveBlocker();
   await startEmbeddedProductionServer();
   createMainWindow();
   setupAutoUpdater();
+
+  // Monitor GPU / utility child process crashes and auto-refresh displays if GPU resets
+  app.on('child-process-gone', (_event, details) => {
+    const type = (details && details.type) || 'unknown';
+    const reason = (details && details.reason) || 'unknown';
+    if (reason === 'clean-exit') return;
+    console.warn(`[Recovery] Child process gone (${type}: ${reason})`);
+    if (type === 'GPU') {
+      const displayWindows = [
+        previewWindow,
+        multiPreviewWindow,
+        presenterWindow,
+        multiOutputWindow,
+        ...Array.from(outputWindowsByList.values()).map((entry) => entry && entry.win),
+      ];
+      for (const win of displayWindows) {
+        try {
+          if (win && !win.isDestroyed()) {
+            win.webContents.invalidate();
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+  });
 
   screen.on('display-added', () => {
     notifyDisplaysChanged();
@@ -3362,6 +3784,11 @@ app.whenReady().then(async () => {
 });
 
 app.on('before-quit', () => {
+  stopDisplayPowerSaveBlocker();
+  if (embeddedSseKeepaliveTimer) {
+    clearInterval(embeddedSseKeepaliveTimer);
+    embeddedSseKeepaliveTimer = null;
+  }
   if (previewWindow && !previewWindow.isDestroyed()) {
     saveSecondaryWindowBounds('preview', previewWindow.getBounds(), true);
   }
@@ -3372,6 +3799,7 @@ app.on('before-quit', () => {
 });
 
 app.on('window-all-closed', () => {
+  stopDisplayPowerSaveBlocker();
   if (embeddedServer) {
     try {
       embeddedServer.close();

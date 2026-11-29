@@ -21,6 +21,7 @@ import {
   Check,
   X,
   Wifi,
+  Globe,
   History,
   Palette,
   FolderInput,
@@ -62,6 +63,8 @@ interface BottomBarProps {
   isPresenterActive?: boolean;
   isLanControlActive?: boolean;
   isLanDisplayActive?: boolean;
+  isGlobalLiveActive?: boolean;
+  onOpenGlobalLive?: () => void;
   activeNdiByList?: Record<string, boolean>;
   ndiStreamStatus?: NdiStreamStatus;
   onToggleNdiStream?: (mode: 'single' | 'multi', listId?: string) => void;
@@ -101,6 +104,8 @@ export const BottomBar: React.FC<BottomBarProps> = ({
   isPresenterActive = false,
   isLanControlActive = false,
   isLanDisplayActive = false,
+  isGlobalLiveActive = false,
+  onOpenGlobalLive,
   activeNdiByList = {},
   ndiStreamStatus,
   onToggleNdiStream,
@@ -543,6 +548,28 @@ export const BottomBar: React.FC<BottomBarProps> = ({
               </button>
             );
           })}
+
+          {onOpenGlobalLive && (
+            <button
+              type="button"
+              onClick={onOpenGlobalLive}
+              title={
+                isGlobalLiveActive
+                  ? 'Global Live Link Active — Broadcasting timer & schedule worldwide (Click to manage or copy link)'
+                  : 'Share a worldwide real-time link for remote viewers to watch the timer & schedule anywhere'
+              }
+              className={`glass-btn glass-btn-subtle px-3 py-1 rounded-full text-[11px] font-medium flex items-center gap-1.5 cursor-pointer ${
+                isGlobalLiveActive ? 'glass-btn-emerald-active' : ''
+              }`}
+            >
+              {isGlobalLiveActive ? (
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-200 animate-pulse" />
+              ) : (
+                <Globe className="w-3 h-3 text-emerald-400" />
+              )}
+              <span>Global Live</span>
+            </button>
+          )}
         </div>
 
         {/* Fullscreen Monitor Selector Dropdown (Independent per List Tab) */}

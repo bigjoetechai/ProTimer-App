@@ -1,0 +1,272 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Default-deny global safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // GLOBAL HARDENED PRIMITIVES
+    // =========================================================================
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidRoomId(id) {
+      return id is string && id.size() >= 8 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidStatus(status) {
+      return status is string && status in ['idle', 'cued', 'running', 'paused', 'completed', 'overtime'];
+    }
+
+    function isValidTimerType(t) {
+      return t is string && t in ['countdown', 'count_up', 'stopwatch', 'digital_clock', 'meeting_timer', 'empty', 'spacer', 'count_down'];
+    }
+
+    function isValidEndAction(a) {
+      return a is string && a in ['stop', 'count_up', 'next_timer', 'loop', 'blackout', 'none'];
+    }
+
+    function isBoundedString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // =========================================================================
+    // VALIDATION BLUEPRINTS (Anti-Update-Gap — called on both create & update)
+    // =========================================================================
+    function isValidLiveRoom(data, roomId) {
+      return data.keys().hasAll([
+        'roomId', 'ownerId', 'listId', 'listName', 'title',
+        'isLive', 'showSchedule', 'status',
+        'activeTimerId', 'activeTimerName', 'activeTimerType', 'activeEndAction',
+        'cuedTimerId', 'cuedTimerName',
+        'durationSeconds', 'baseRemainingSeconds', 'baseElapsedSeconds',
+        'syncEpochMs', 'speed',
+        'alert1Seconds', 'alert1Color', 'alert1Flash',
+        'alert2Seconds', 'alert2Color', 'alert2Flash',
+        'isBlackout', 'isClockMode',
+        'messageText', 'messageVisible', 'messageColor', 'messageFlash',
+        'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'roomId', 'ownerId', 'listId', 'listName', 'title',
+        'isLive', 'showSchedule', 'status',
+        'activeTimerId', 'activeTimerName', 'activeTimerType', 'activeEndAction',
+        'cuedTimerId', 'cuedTimerName',
+        'durationSeconds', 'baseRemainingSeconds', 'baseElapsedSeconds',
+        'syncEpochMs', 'speed',
+        'alert1Seconds', 'alert1Color', 'alert1Flash',
+        'alert2Seconds', 'alert2Color', 'alert2Flash',
+        'isBlackout', 'isClockMode',
+        'messageText', 'messageVisible', 'messageColor', 'messageFlash',
+        'createdAt', 'updatedAt'
+      ])
+      && data.roomId == roomId
+      && isValidRoomId(data.roomId)
+      && isValidId(data.ownerId)
+      && data.ownerId == request.auth.uid
+      && isBoundedString(data.listId, 1, 128)
+      && isBoundedString(data.listName, 1, 120)
+      && isBoundedString(data.title, 1, 140)
+      && data.isLive is bool
+      && data.showSchedule is bool
+      && isValidStatus(data.status)
+      && isBoundedString(data.activeTimerId, 0, 128)
+      && isBoundedString(data.activeTimerName, 0, 160)
+      && isValidTimerType(data.activeTimerType)
+      && isValidEndAction(data.activeEndAction)
+      && isBoundedString(data.cuedTimerId, 0, 128)
+      && isBoundedString(data.cuedTimerName, 0, 160)
+      && data.durationSeconds is number && data.durationSeconds >= 0 && data.durationSeconds <= 864000
+      && data.baseRemainingSeconds is number && data.baseRemainingSeconds >= -864000 && data.baseRemainingSeconds <= 864000
+      && data.baseElapsedSeconds is number && data.baseElapsedSeconds >= 0 && data.baseElapsedSeconds <= 864000
+      && data.syncEpochMs is number && data.syncEpochMs >= 0
+      && data.speed is number && data.speed >= 1 && data.speed <= 200
+      && data.alert1Seconds is number && data.alert1Seconds >= -1 && data.alert1Seconds <= 864000
+      && isBoundedString(data.alert1Color, 0, 24)
+      && data.alert1Flash is bool
+      && data.alert2Seconds is number && data.alert2Seconds >= -1 && data.alert2Seconds <= 864000
+      && isBoundedString(data.alert2Color, 0, 24)
+      && data.alert2Flash is bool
+      && data.isBlackout is bool
+      && data.isClockMode is bool
+      && isBoundedString(data.messageText, 0, 400)
+      && data.messageVisible is bool
+      && isBoundedString(data.messageColor, 0, 24)
+      && data.messageFlash is bool
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidLiveCue(data, roomId, cueId) {
+      return data.keys().hasAll([
+        'cueId', 'roomId', 'ownerId', 'order', 'name',
+        'durationSeconds', 'type', 'endAction', 'status',
+        'startTime', 'endTime', 'scheduledStartTime',
+        'notes', 'colorTag', 'isPublicViewable',
+        'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'cueId', 'roomId', 'ownerId', 'order', 'name',
+        'durationSeconds', 'type', 'endAction', 'status',
+        'startTime', 'endTime', 'scheduledStartTime',
+        'notes', 'colorTag', 'isPublicViewable',
+        'createdAt', 'updatedAt'
+      ])
+      && data.cueId == cueId
+      && isValidId(data.cueId)
+      && data.roomId == roomId
+      && isValidRoomId(data.roomId)
+      && isValidId(data.ownerId)
+      && data.ownerId == request.auth.uid
+      && data.order is number && data.order >= 0 && data.order <= 10000
+      && isBoundedString(data.name, 1, 160)
+      && data.durationSeconds is number && data.durationSeconds >= 0 && data.durationSeconds <= 864000
+      && isValidTimerType(data.type)
+      && isValidEndAction(data.endAction)
+      && isValidStatus(data.status)
+      && isBoundedString(data.startTime, 0, 32)
+      && isBoundedString(data.endTime, 0, 32)
+      && isBoundedString(data.scheduledStartTime, 0, 32)
+      && isBoundedString(data.notes, 0, 500)
+      && isBoundedString(data.colorTag, 0, 24)
+      && data.isPublicViewable is bool
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isParentRoomOwner(roomId) {
+      return exists(/databases/$(database)/documents/liveRooms/$(roomId))
+        && get(/databases/$(database)/documents/liveRooms/$(roomId)).data.ownerId == request.auth.uid;
+    }
+
+    // =========================================================================
+    // COLLECTION: /liveRooms/{roomId}
+    // =========================================================================
+    match /liveRooms/{roomId} {
+      // Single-document get: public for viewers with the exact unguessable link ONLY while isLive is true, or always for the verified owner
+      allow get: if isValidRoomId(roomId)
+        && (existing().isLive == true || (isVerifiedUser() && existing().ownerId == request.auth.uid));
+
+      // List queries: strictly scoped to the verified owner's own rooms (prevents scraping)
+      allow list: if isVerifiedUser() && existing().ownerId == request.auth.uid;
+
+      // Create: verified user creating their own room with server timestamps
+      allow create: if isVerifiedUser()
+        && isValidRoomId(roomId)
+        && isValidLiveRoom(incoming(), roomId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      // Update: validation blueprint first, immutable fields locked, action-scoped affectedKeys allowlists
+      allow update: if isVerifiedUser()
+        && isValidRoomId(roomId)
+        && isValidLiveRoom(incoming(), roomId)
+        && existing().ownerId == request.auth.uid
+        && incoming().roomId == existing().roomId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Live playback state & message sync
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'listId', 'listName', 'status',
+            'activeTimerId', 'activeTimerName', 'activeTimerType', 'activeEndAction',
+            'cuedTimerId', 'cuedTimerName',
+            'durationSeconds', 'baseRemainingSeconds', 'baseElapsedSeconds',
+            'syncEpochMs', 'speed',
+            'alert1Seconds', 'alert1Color', 'alert1Flash',
+            'alert2Seconds', 'alert2Color', 'alert2Flash',
+            'isBlackout', 'isClockMode',
+            'messageText', 'messageVisible', 'messageColor', 'messageFlash',
+            'updatedAt'
+          ])
+          ||
+          // Action 2: Broadcast settings & live toggle
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'listId', 'listName', 'isLive', 'showSchedule', 'updatedAt'
+          ])
+        );
+
+      // Delete: verified owner only
+      allow delete: if isVerifiedUser()
+        && isValidRoomId(roomId)
+        && existing().ownerId == request.auth.uid;
+
+      // =======================================================================
+      // SUBCOLLECTION: /liveRooms/{roomId}/cues/{cueId}
+      // =======================================================================
+      match /cues/{cueId} {
+        // Single cue read: viewable while published or by verified owner
+        allow get: if isValidRoomId(roomId)
+          && isValidId(cueId)
+          && (existing().isPublicViewable == true || (isVerifiedUser() && existing().ownerId == request.auth.uid));
+
+        // List cues for a room: enforces resource.data directly (no get() inside list)
+        allow list: if isValidRoomId(roomId)
+          && (existing().isPublicViewable == true || (isVerifiedUser() && existing().ownerId == request.auth.uid));
+
+        // Create cue: Auth -> Static Validation -> Master Gate parent ownership check
+        allow create: if isVerifiedUser()
+          && isValidRoomId(roomId)
+          && isValidId(cueId)
+          && isValidLiveCue(incoming(), roomId, cueId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isParentRoomOwner(roomId);
+
+        // Update cue: Validation Blueprint + immutable fields + action-scoped keys + Master Gate
+        allow update: if isVerifiedUser()
+          && isValidRoomId(roomId)
+          && isValidId(cueId)
+          && isValidLiveCue(incoming(), roomId, cueId)
+          && existing().ownerId == request.auth.uid
+          && incoming().cueId == existing().cueId
+          && incoming().roomId == existing().roomId
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action 1: Sync cue details & live status
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'order', 'name', 'durationSeconds', 'type', 'endAction', 'status',
+              'startTime', 'endTime', 'scheduledStartTime',
+              'notes', 'colorTag', 'isPublicViewable', 'updatedAt'
+            ])
+            ||
+            // Action 2: Toggle public visibility on broadcast start/stop
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'isPublicViewable', 'updatedAt'
+            ])
+          )
+          && isParentRoomOwner(roomId);
+
+        // Delete cue: Auth -> Static ID -> Master Gate parent ownership check
+        allow delete: if isVerifiedUser()
+          && isValidRoomId(roomId)
+          && isValidId(cueId)
+          && existing().ownerId == request.auth.uid
+          && isParentRoomOwner(roomId);
+      }
+    }
+  }
+}

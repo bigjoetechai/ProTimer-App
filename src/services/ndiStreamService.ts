@@ -103,6 +103,9 @@ class NdiStreamService {
   private nativeNdi: NdiNativeDiagnostics | undefined = undefined;
 
   private lastSyncedConfigSig = '';
+  private lastEncodedVisualSig = '';
+  private lastEncodedFrameAt = 0;
+  private isFetchingNetworkInfo = false;
 
   constructor() {
     if (typeof window !== 'undefined') {
@@ -110,16 +113,36 @@ class NdiStreamService {
         this.latestPayload = payload;
         this.reconcileListsAndNames(payload);
         // NOTE: Do NOT call renderAndTransmitFrame() here!
-        // displaySyncService fires at 20Hz while a cue is running; the dedicated
+        // displaySyncService fires repeatedly while a cue is running; the dedicated
         // renderTimer handles frame rendering at a controlled, non-blocking rate.
       });
 
       window.addEventListener('protimer-prefs-updated', () => {
+        this.lastEncodedVisualSig = '';
         if (this.isAnyStreamActive()) {
           this.syncConfigToServer(true);
           this.restartRenderLoop();
         }
         this.notifySubscribers();
+      });
+
+      window.addEventListener('beforeunload', () => {
+        if (this.renderTimer) {
+          clearInterval(this.renderTimer);
+          this.renderTimer = null;
+        }
+        if (this.statusPollTimer) {
+          clearInterval(this.statusPollTimer);
+          this.statusPollTimer = null;
+        }
+        if (this.activeFrameAbortController) {
+          try {
+            this.activeFrameAbortController.abort();
+          } catch {
+            // ignore
+          }
+          this.activeFrameAbortController = null;
+        }
       });
 
       this.fetchNetworkInfo();
@@ -203,9 +226,14 @@ class NdiStreamService {
   }
 
   private async fetchNetworkInfo(): Promise<void> {
-    if (typeof window === 'undefined') return;
+    if (typeof window === 'undefined' || this.isFetchingNetworkInfo) return;
+    this.isFetchingNetworkInfo = true;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 3000) : null;
     try {
-      const res = await fetch(resolveApiUrl('/api/lan/ndi/status'));
+      const res = await fetch(resolveApiUrl('/api/lan/ndi/status'), {
+        signal: controller?.signal,
+      });
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.ips)) this.ips = data.ips;
@@ -218,7 +246,10 @@ class NdiStreamService {
         this.notifySubscribers();
       }
     } catch {
-      // Ignore if offline
+      // Ignore if offline or timed out
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+      this.isFetchingNetworkInfo = false;
     }
   }
 
@@ -421,6 +452,7 @@ class NdiStreamService {
       this.isSendingFrame = false;
     }
 
+    this.lastEncodedVisualSig = '';
     const anyActive = this.isAnyStreamActive();
     if (anyActive) {
       this.syncConfigToServer(true);
@@ -587,6 +619,30 @@ class NdiStreamService {
     if (!ctx) return;
 
     const isBlackout = Boolean(payload?.isBlackout);
+    const nowMs = Date.now();
+    const clockSecBucket = Math.floor(nowMs / 1000);
+    const blinkBucket = Math.floor(nowMs / 500);
+    const pulseBucket = Math.floor(nowMs / 120);
+
+    // Deduplicate identical visual frames so we don't re-encode 1280x720 canvas & 3.7MB bitmaps
+    // 10x/sec when the displayed second and visual overlays have not changed!
+    // Native NDI C++ keepalive continues delivering the latest frame smoothly at full cadence.
+    let visualSig = `${cw}x${ch}|${status.alphaChannel ? 1 : 0}|${status.multiActive ? 1 : 0}|${isBlackout ? 1 : 0}|${payload?.isClockMode ? clockSecBucket : 0}|${payload?.activeMessage?.visible ? `${payload.activeMessage.text}:${payload.activeMessage.color}` : ''}`;
+    for (const lid of targetListIds) {
+      const c = listCueMap.get(lid);
+      const secRounded = c ? Math.floor(c.secondsRemaining) : 0;
+      const pctRounded = c ? Math.round((c.progressPercent || 0) * 2) : 0;
+      const needsBlink = Boolean(c?.alertOnOff && (c.status === 'running' || c.status === 'overtime'));
+      const needsPulse = Boolean(c?.alertFlash && prefs.flashAlertsEnabled !== false && (c.status === 'running' || c.status === 'overtime'));
+      const needsClock = Boolean(c?.activeTimer?.type === 'digital_clock');
+      visualSig += `|${lid}:${c?.activeTimer?.id || ''}:${c?.activeTimer?.name || ''}:${c?.status || 'idle'}:${secRounded}:${c?.isOvertime ? 1 : 0}:${c?.activeAlertLevel || 'none'}:${c?.alertColor || ''}:${pctRounded}:${needsBlink ? blinkBucket : 0}:${needsPulse ? pulseBucket : 0}:${needsClock ? clockSecBucket : 0}`;
+    }
+
+    if (visualSig === this.lastEncodedVisualSig && nowMs - this.lastEncodedFrameAt < 1000) {
+      return;
+    }
+    this.lastEncodedVisualSig = visualSig;
+    this.lastEncodedFrameAt = nowMs;
     // In standalone Node.js mode (non-Electron), nativeImage isn't available on the server,
     // so attach raw RGBA pixels whenever the native NDI runtime DLL is loaded.
     const isElectronEnv =

@@ -7,3 +7,5 @@ export * from './MultiFullscreenDisplay';
 export * from './LanControlDisplay';
 export * from './LanDesktopDisplay';
 export * from './NdiDisplay';
+export * from './RemoteViewerPage';
+
