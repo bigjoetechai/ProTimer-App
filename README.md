@@ -19,14 +19,14 @@
 
 | Platform | Package | Download | Size | Notes |
 | :--- | :--- | :--- | ---: | :--- |
-| Windows (x64) | Installer (Auto-Update) | [ProTimer-v3.5.0-Setup.exe](https://github.com/bigjoetechai/ProTimer-App/releases/download/v3.5.0/ProTimer-v3.5.0-Setup.exe) | 142.2 MB | Recommended — supports automatic in-app updates |
+| Windows (x64) | Installer (Auto-Update) | [ProTimer-v3.5.0-Setup.exe](https://github.com/bigjoetechai/ProTimer-App/releases/download/v3.5.0/ProTimer-v3.5.0-Setup.exe) | 142.1 MB | Recommended — supports automatic in-app updates |
 | Windows (x64) | Portable Executable | [ProTimer-v3.5.0-Portable.exe](https://github.com/bigjoetechai/ProTimer-App/releases/download/v3.5.0/ProTimer-v3.5.0-Portable.exe) | 117.4 MB | No installation required |
-| macOS (Apple Silicon) | DMG Installer (`arm64`) | [ProTimer-v3.5.0-Mac-arm64.dmg](https://github.com/bigjoetechai/ProTimer-App/releases/download/v3.5.0/ProTimer-v3.5.0-Mac-arm64.dmg) | 170.2 MB | For M1 / M2 / M3 / M4 Macs |
-| macOS (Apple Silicon) | ZIP Archive (`arm64`) | [ProTimer-v3.5.0-Mac-arm64.zip](https://github.com/bigjoetechai/ProTimer-App/releases/download/v3.5.0/ProTimer-v3.5.0-Mac-arm64.zip) | 163.9 MB | Portable macOS bundle |
-| macOS (Intel) | DMG Installer (`x64`) | [ProTimer-v3.5.0-Mac-x64.dmg](https://github.com/bigjoetechai/ProTimer-App/releases/download/v3.5.0/ProTimer-v3.5.0-Mac-x64.dmg) | 178.0 MB | For Intel-based Macs |
-| macOS (Intel) | ZIP Archive (`x64`) | [ProTimer-v3.5.0-Mac-x64.zip](https://github.com/bigjoetechai/ProTimer-App/releases/download/v3.5.0/ProTimer-v3.5.0-Mac-x64.zip) | 171.7 MB | Portable macOS bundle |
-| Linux (x64) | AppImage (Auto-Update) | [ProTimer-v3.5.0-Linux-x86_64.AppImage](https://github.com/bigjoetechai/ProTimer-App/releases/download/v3.5.0/ProTimer-v3.5.0-Linux-x86_64.AppImage) | 177.8 MB | Universal Linux package with auto-update support |
-| Linux (x64) | Debian / Ubuntu (`.deb`) | [ProTimer-v3.5.0-Linux-amd64.deb](https://github.com/bigjoetechai/ProTimer-App/releases/download/v3.5.0/ProTimer-v3.5.0-Linux-amd64.deb) | 125.6 MB | Install with `sudo apt install ./ProTimer-*.deb` |
+| macOS (Apple Silicon) | DMG Installer (`arm64`) | [ProTimer-v3.5.0-Mac-arm64.dmg](https://github.com/bigjoetechai/ProTimer-App/releases/download/v3.5.0/ProTimer-v3.5.0-Mac-arm64.dmg) | 171.2 MB | For M1 / M2 / M3 / M4 Macs |
+| macOS (Apple Silicon) | ZIP Archive (`arm64`) | [ProTimer-v3.5.0-Mac-arm64.zip](https://github.com/bigjoetechai/ProTimer-App/releases/download/v3.5.0/ProTimer-v3.5.0-Mac-arm64.zip) | 164.9 MB | Portable macOS bundle |
+| macOS (Intel) | DMG Installer (`x64`) | [ProTimer-v3.5.0-Mac-x64.dmg](https://github.com/bigjoetechai/ProTimer-App/releases/download/v3.5.0/ProTimer-v3.5.0-Mac-x64.dmg) | 176.4 MB | For Intel-based Macs |
+| macOS (Intel) | ZIP Archive (`x64`) | [ProTimer-v3.5.0-Mac-x64.zip](https://github.com/bigjoetechai/ProTimer-App/releases/download/v3.5.0/ProTimer-v3.5.0-Mac-x64.zip) | 170.0 MB | Portable macOS bundle |
+| Linux (x64) | AppImage (Auto-Update) | [ProTimer-v3.5.0-Linux-x86_64.AppImage](https://github.com/bigjoetechai/ProTimer-App/releases/download/v3.5.0/ProTimer-v3.5.0-Linux-x86_64.AppImage) | 177.6 MB | Universal Linux package with auto-update support |
+| Linux (x64) | Debian / Ubuntu (`.deb`) | [ProTimer-v3.5.0-Linux-amd64.deb](https://github.com/bigjoetechai/ProTimer-App/releases/download/v3.5.0/ProTimer-v3.5.0-Linux-amd64.deb) | 125.4 MB | Install with `sudo apt install ./ProTimer-*.deb` |
 
 For checksums, upgrade steps, and the full change summary, see **[RELEASE_NOTES_v3.5.0.md](./RELEASE_NOTES_v3.5.0.md)**.
 
