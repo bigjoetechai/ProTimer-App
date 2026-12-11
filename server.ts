@@ -21,6 +21,8 @@ import {
   registerElectronNativeDecoder,
   type NativeDataUrlDecoder,
 } from './server/lanHandler.ts';
+import { createCloudLiveRouter } from './server/cloudLiveRelay.ts';
+import { createAiRouter } from './server/aiRouter.ts';
 
 dotenv.config();
 
@@ -86,12 +88,19 @@ export async function startExpressServer(
   const app = express();
   const server = http.createServer(app);
 
-  // Security & CORS headers for local Electron windows & LAN clients
+  // Security headers + Cloud Run Global Live Relay (strict origin-validated CORS, no wildcard on auth endpoints)
   app.disable('x-powered-by');
-  app.use((req, res, next) => {
+  app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+    next();
+  });
+
+  app.use('/api/cloud', createCloudLiveRouter());
+
+  // Local LAN CORS headers for Electron windows & local network /api/lan clients
+  app.use((req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-ProTimer-Console');
@@ -116,6 +125,7 @@ export async function startExpressServer(
   });
 
   app.use(express.json({ limit: '25mb' }));
+  app.use('/api/ai', createAiRouter());
 
   if (!isProd) {
     // Vite Dev Server Middleware Mode

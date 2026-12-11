@@ -85,23 +85,86 @@ export interface AppPreferences {
 export interface ListBackgroundImageConfig {
   dataUrl: string;
   fileName: string;
+  mediaType?: 'image' | 'video';
+  mimeType?: string;
+}
+
+const VIDEO_EXT_REGEX = /\.(mp4|webm|mov|m4v|ogv|ogg)$/i;
+
+/**
+ * Checks whether a file name or MIME type represents a supported video asset.
+ */
+export function isVideoFileNameOrType(
+  fileName?: string | null,
+  mimeType?: string | null
+): boolean {
+  const cleanMime = (mimeType || '').trim().toLowerCase();
+  if (cleanMime.startsWith('video/') || cleanMime === 'application/ogg') {
+    return true;
+  }
+  const cleanName = (fileName || '').split('?')[0].split('#')[0].trim();
+  return VIDEO_EXT_REGEX.test(cleanName);
 }
 
 /**
- * Resolves the effective background image Data URL for a given Cue List ID.
- * Each list has its own independent background image; returns empty string ('')
- * for pure black background when no image is uploaded for that list or when removed.
+ * Determines whether a stored background URL / metadata entry is a video.
+ */
+export function isVideoMediaUrl(
+  url?: string | null,
+  fileName?: string | null,
+  mediaType?: 'image' | 'video'
+): boolean {
+  if (mediaType === 'video') return true;
+  if (mediaType === 'image') return false;
+  const cleanUrl = (url || '').trim();
+  if (!cleanUrl) return false;
+  if (cleanUrl.toLowerCase().startsWith('data:video/')) return true;
+  if (cleanUrl.toLowerCase().includes('#video')) return true;
+  const urlPath = cleanUrl.split('?')[0].split('#')[0];
+  if (VIDEO_EXT_REGEX.test(urlPath)) return true;
+  if (fileName && isVideoFileNameOrType(fileName, null)) return true;
+  return false;
+}
+
+/**
+ * Resolves full background media metadata (URL, filename, image/video type) for a given Cue List ID.
+ */
+export function resolveBackgroundMediaForList(
+  prefs: AppPreferences | null | undefined,
+  listId?: string | null
+): { url: string; fileName: string; mediaType: 'image' | 'video'; mimeType?: string } {
+  if (!prefs || !listId || !prefs.listBackgroundImages) {
+    return { url: '', fileName: '', mediaType: 'image' };
+  }
+  const entry = prefs.listBackgroundImages[listId];
+  if (entry && typeof entry.dataUrl === 'string' && entry.dataUrl.trim().length > 0) {
+    const mediaType: 'image' | 'video' = isVideoMediaUrl(
+      entry.dataUrl,
+      entry.fileName,
+      entry.mediaType
+    )
+      ? 'video'
+      : 'image';
+    return {
+      url: entry.dataUrl,
+      fileName: entry.fileName || '',
+      mediaType,
+      mimeType: entry.mimeType,
+    };
+  }
+  return { url: '', fileName: '', mediaType: 'image' };
+}
+
+/**
+ * Resolves the effective background media URL for a given Cue List ID.
+ * Each list has its own independent background (image or video); returns empty string ('')
+ * for pure black background when no media is uploaded for that list or when removed.
  */
 export function resolveBackgroundImageForList(
   prefs: AppPreferences | null | undefined,
   listId?: string | null
 ): string {
-  if (!prefs || !listId || !prefs.listBackgroundImages) return '';
-  const entry = prefs.listBackgroundImages[listId];
-  if (entry && typeof entry.dataUrl === 'string' && entry.dataUrl.trim().length > 0) {
-    return entry.dataUrl;
-  }
-  return '';
+  return resolveBackgroundMediaForList(prefs, listId).url;
 }
 
 /**

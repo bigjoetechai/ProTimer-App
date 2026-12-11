@@ -5,7 +5,7 @@
  * Security: contextIsolation: true, nodeIntegration: false.
  */
 
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 let detectedLanPort = 3000;
 for (const arg of process.argv || []) {
@@ -323,6 +323,45 @@ contextBridge.exposeInMainWorld('electronAPI', {
    * Retrieve all installed system font families on the host OS.
    */
   getSystemFonts: () => ipcRenderer.invoke('get-system-fonts'),
+
+  /**
+   * Persist a background video or image into the local desktop media store so all display windows
+   * and LAN displays can stream it efficiently without base64/localStorage bloat.
+   */
+  saveBackgroundMedia: async (file, listId) => {
+    if (!file) return { success: false, error: 'No file provided' };
+    let sourcePath = '';
+    try {
+      if (webUtils && typeof webUtils.getPathForFile === 'function') {
+        sourcePath = webUtils.getPathForFile(file) || '';
+      }
+    } catch {
+      sourcePath = '';
+    }
+    if (sourcePath) {
+      return ipcRenderer.invoke('save-background-media', {
+        listId: typeof listId === 'string' ? listId : 'list',
+        fileName: file.name || 'background',
+        mimeType: file.type || '',
+        sourcePath,
+      });
+    }
+    const arrayBuffer = await file.arrayBuffer();
+    return ipcRenderer.invoke('save-background-media', {
+      listId: typeof listId === 'string' ? listId : 'list',
+      fileName: file.name || 'background',
+      mimeType: file.type || '',
+      buffer: new Uint8Array(arrayBuffer),
+    });
+  },
+
+  /**
+   * Delete a previously stored desktop background media file by URL.
+   */
+  deleteBackgroundMedia: (mediaUrl) => {
+    if (typeof mediaUrl !== 'string' || !mediaUrl) return Promise.resolve(false);
+    return ipcRenderer.invoke('delete-background-media', mediaUrl);
+  },
 
   // ===========================================================================
   // 5. AUTO-UPDATER (GitHub Releases via electron-updater + GitHub API fallback)

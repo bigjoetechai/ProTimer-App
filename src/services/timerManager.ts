@@ -417,10 +417,19 @@ class TimerManagerService {
     }
 
     if (savedTimers.length > 0) {
+      const normalizedTimers: TimerItem[] = [];
       savedTimers.forEach((t) => {
         t.status = t.status === 'running' ? 'paused' : (t.status || 'idle');
+        if (t.status !== 'paused' && t.status !== 'overtime') {
+          if (this.resetTimerToConfiguredDuration(t, 'idle')) {
+            normalizedTimers.push(t);
+          }
+        }
         this.timers.set(t.id, t);
       });
+      if (normalizedTimers.length > 0) {
+        await storageService.saveTimersBatch(normalizedTimers);
+      }
     }
 
     // Load persisted timer run history logs
@@ -859,6 +868,92 @@ class TimerManagerService {
     return undefined;
   }
 
+  private getConfiguredResetSeconds(timer: TimerItem): number {
+    if (timer.type === 'count_up') {
+      return timer.startingValueSeconds || 0;
+    }
+    if (timer.type === 'stopwatch' || timer.type === 'empty' || timer.type === 'spacer') {
+      return 0;
+    }
+    if (timer.type === 'digital_clock') {
+      const now = new Date();
+      return now.getHours() * 3600 + now.getMinutes() * 60 + now.getSeconds();
+    }
+    return timer.durationSeconds;
+  }
+
+  private resetTimerToConfiguredDuration(
+    timer: TimerItem,
+    nextStatus: TimerStatus = 'idle'
+  ): boolean {
+    let changed = false;
+
+    if (
+      typeof timer.baseDurationSeconds === 'number' &&
+      timer.baseDurationSeconds >= 1 &&
+      timer.durationSeconds !== timer.baseDurationSeconds
+    ) {
+      timer.durationSeconds = timer.baseDurationSeconds;
+      changed = true;
+    }
+    if (timer.baseDurationSeconds !== undefined) {
+      timer.baseDurationSeconds = undefined;
+      changed = true;
+    }
+
+    const expectedRemaining = this.getConfiguredResetSeconds(timer);
+
+    if (timer.elapsedSeconds !== 0) {
+      timer.elapsedSeconds = 0;
+      changed = true;
+    }
+    if (timer.remainingSeconds !== expectedRemaining) {
+      timer.remainingSeconds = expectedRemaining;
+      changed = true;
+    }
+    if (timer.status !== nextStatus) {
+      timer.status = nextStatus;
+      changed = true;
+    }
+    if (timer.triggeredAlertIds && timer.triggeredAlertIds.length > 0) {
+      timer.triggeredAlertIds = [];
+      changed = true;
+    }
+    const timerMeta = timer as unknown as { endActionTriggered?: boolean };
+    if (timerMeta.endActionTriggered) {
+      timerMeta.endActionTriggered = false;
+      changed = true;
+    }
+    if (timer.endTime !== undefined && nextStatus === 'idle') {
+      timer.endTime = undefined;
+      changed = true;
+    }
+
+    return changed;
+  }
+
+  private resetInactiveTimersInList(listId: string, excludeTimerId?: string): void {
+    const list = this.lists.get(listId);
+    if (!list) return;
+
+    list.timerIds.forEach((tid) => {
+      if (excludeTimerId && tid === excludeTimerId) return;
+      const t = this.timers.get(tid);
+      if (!t) return;
+      const isActive =
+        this.runningTimerIds.has(tid) ||
+        t.status === 'running' ||
+        t.status === 'overtime' ||
+        t.status === 'paused';
+      if (isActive) return;
+
+      const targetStatus: TimerStatus = t.status === 'cued' ? 'cued' : 'idle';
+      if (this.resetTimerToConfiguredDuration(t, targetStatus)) {
+        this.saveTimerToStorage(t);
+      }
+    });
+  }
+
   private getActiveTimerInList(listId: string): TimerItem | null {
     const list = this.lists.get(listId);
     if (!list) return null;
@@ -962,7 +1057,7 @@ class TimerManagerService {
     const timer = this.timers.get(idToStart);
     if (!timer || timer.type === 'spacer') return;
 
-    // Transition any other running/overtime/paused timer in THIS SAME LIST to completed/idle
+    // Transition any other running/overtime/paused timer in THIS SAME LIST back to idle & reset to configured duration
     targetList.timerIds.forEach((tid) => {
       if (tid !== idToStart) {
         const prevTimer = this.timers.get(tid);
@@ -973,12 +1068,13 @@ class TimerManagerService {
             prevTimer.status === 'paused')
         ) {
           this.recordTimerStop(prevTimer, 'stopped');
-          prevTimer.status = 'completed';
           this.runningTimerIds.delete(tid);
+          this.resetTimerToConfiguredDuration(prevTimer, 'idle');
           this.saveTimerToStorage(prevTimer);
         }
       }
     });
+    this.resetInactiveTimersInList(targetList.id, idToStart);
 
     const wasPaused = timer.status === 'paused';
 
@@ -1061,22 +1157,11 @@ class TimerManagerService {
       this.recordTimerStop(timer, 'stopped');
     }
 
-    timer.status = 'idle';
-    timer.triggeredAlertIds = [];
-    (timer as unknown as { endActionTriggered?: boolean }).endActionTriggered = false;
     this.runningTimerIds.delete(idToStop);
     this.checkStopTicker();
 
-    // Reset elapsed and remaining back to configured values
-    timer.elapsedSeconds = 0;
-    if (timer.type === 'count_up' || timer.type === 'stopwatch') {
-      timer.remainingSeconds = timer.startingValueSeconds || 0;
-    } else if (timer.type === 'digital_clock') {
-      const now = new Date();
-      timer.remainingSeconds = now.getHours() * 3600 + now.getMinutes() * 60 + now.getSeconds();
-    } else {
-      timer.remainingSeconds = timer.durationSeconds;
-    }
+    // Reset elapsed, remaining, and live +/- adjustments back to configured values
+    this.resetTimerToConfiguredDuration(timer, 'idle');
 
     if (parentList) {
       this.cuedTimerIdByList.set(parentList.id, idToStop);
@@ -1090,6 +1175,7 @@ class TimerManagerService {
         }
       }
       this.primeCuedTimerInList(idToStop, parentList);
+      this.resetInactiveTimersInList(parentList.id, idToStop);
     }
 
     this.saveTimerToStorage(timer);
@@ -1179,6 +1265,26 @@ class TimerManagerService {
 
     const parentList = this.findListForTimer(idToRestart) || this.lists.get(resolvedListId);
 
+    if (parentList) {
+      parentList.timerIds.forEach((tid) => {
+        if (tid !== idToRestart) {
+          const prevTimer = this.timers.get(tid);
+          if (
+            prevTimer &&
+            (prevTimer.status === 'running' ||
+              prevTimer.status === 'overtime' ||
+              prevTimer.status === 'paused')
+          ) {
+            this.recordTimerStop(prevTimer, 'stopped');
+            this.runningTimerIds.delete(tid);
+            this.resetTimerToConfiguredDuration(prevTimer, 'idle');
+            this.saveTimerToStorage(prevTimer);
+          }
+        }
+      });
+      this.resetInactiveTimersInList(parentList.id, idToRestart);
+    }
+
     if (
       this.activeLogIdByTimerId.has(idToRestart) ||
       timer.status === 'running' ||
@@ -1188,25 +1294,12 @@ class TimerManagerService {
       this.recordTimerStop(timer, 'stopped');
     }
 
+    // Reset to original configured duration, starting values, and clear triggered alert states
+    this.resetTimerToConfiguredDuration(timer, 'running');
+
     const now = new Date();
     timer.startTime = formatClock(now, true);
     timer.endTime = calculateEndTime(timer.durationSeconds, now);
-
-    // Reset to starting values and clear triggered alert states
-    timer.elapsedSeconds = 0;
-    timer.triggeredAlertIds = [];
-    (timer as unknown as { endActionTriggered?: boolean }).endActionTriggered = false;
-
-    if (timer.type === 'count_up' || timer.type === 'stopwatch') {
-      timer.remainingSeconds = timer.durationSeconds;
-    } else if (timer.type === 'digital_clock') {
-      timer.elapsedSeconds = 0;
-      timer.remainingSeconds = now.getHours() * 3600 + now.getMinutes() * 60 + now.getSeconds();
-    } else {
-      timer.remainingSeconds = timer.durationSeconds;
-    }
-
-    timer.status = 'running';
     (timer as unknown as { lastWallClockTime: number }).lastWallClockTime = now.getTime();
 
     if (parentList) {
@@ -1248,7 +1341,7 @@ class TimerManagerService {
         if (tid !== targetId) {
           const other = this.timers.get(tid);
           if (other && other.status === 'cued') {
-            other.status = 'idle';
+            this.resetTimerToConfiguredDuration(other, 'idle');
             this.saveTimerToStorage(other);
           }
         }
@@ -1434,7 +1527,20 @@ class TimerManagerService {
     const timer = this.timers.get(id);
     if (!timer) return;
 
+    const isActivelyRunningOrPaused =
+      timer.status === 'running' || timer.status === 'overtime' || timer.status === 'paused';
+    if (isActivelyRunningOrPaused) {
+      if (timer.baseDurationSeconds === undefined) {
+        timer.baseDurationSeconds = timer.durationSeconds;
+      }
+    } else {
+      timer.baseDurationSeconds = undefined;
+    }
+
     timer.durationSeconds = Math.max(5, timer.durationSeconds + secondsDelta);
+    if (!isActivelyRunningOrPaused) {
+      timer.baseDurationSeconds = undefined;
+    }
 
     if (timer.type === 'countdown' || timer.type === 'count_down' || timer.type === 'meeting_timer') {
       if (timer.status === 'idle' || timer.status === 'cued') {
@@ -1479,27 +1585,49 @@ class TimerManagerService {
    * Manual duration editing (e.g. user types new duration HH:MM:SS directly).
    */
   public setTimerDuration(targetId: string, newDurationSec: number): void {
+    const owningList = this.findListForTimer(targetId);
+    const resolvedListId = owningList ? owningList.id : this.activeListId;
     this.forwardRemote('SET_TIMER_DURATION', {
       timerId: targetId,
       durationSeconds: newDurationSec,
-      listId: this.activeListId,
+      listId: resolvedListId,
     });
     const timer = this.timers.get(targetId);
     if (!timer) return;
 
-    const clampedSec = Math.max(1, newDurationSec);
+    const clampedSec = Math.max(1, Math.round(newDurationSec));
     timer.durationSeconds = clampedSec;
+    timer.baseDurationSeconds = clampedSec;
 
-    // If timer has not run or is idle/cued, update remaining to match
+    // If timer has not run or is idle/cued, update remaining and projected endTime to match
     if (timer.elapsedSeconds === 0 || timer.status === 'idle' || timer.status === 'cued') {
       timer.remainingSeconds = clampedSec;
+      timer.endTime = calculateEndTime(clampedSec, new Date());
     } else if (timer.type === 'countdown' || timer.type === 'count_down' || timer.type === 'meeting_timer') {
       timer.remainingSeconds = timer.durationSeconds - timer.elapsedSeconds;
-      if (timer.remainingSeconds > 0 && timer.status === 'overtime') {
-        timer.status = 'running';
-        (timer as unknown as { lastWallClockTime: number }).lastWallClockTime = Date.now();
-        this.runningTimerIds.add(timer.id);
-        this.ensureTickerRunning();
+      if (timer.remainingSeconds > 0) {
+        timer.endTime = calculateEndTime(timer.remainingSeconds, new Date());
+
+        if (timer.status === 'overtime') {
+          timer.status = 'running';
+          (timer as unknown as { lastWallClockTime: number }).lastWallClockTime = Date.now();
+          this.runningTimerIds.add(timer.id);
+          this.ensureTickerRunning();
+        }
+
+        if (timer.triggeredAlertIds && timer.triggeredAlertIds.length > 0) {
+          timer.triggeredAlertIds = timer.triggeredAlertIds.filter((alertId) => {
+            if (alertId === 'alert1' && timer.alert1 && timer.remainingSeconds > timer.alert1.timeSeconds) {
+              return false;
+            }
+            if (alertId === 'alert2' && timer.alert2 && timer.remainingSeconds > timer.alert2.timeSeconds) {
+              return false;
+            }
+            return true;
+          });
+        }
+      } else if (timer.status === 'running') {
+        this.handleTimerCompletion(timer);
       }
     }
 
@@ -1622,15 +1750,16 @@ class TimerManagerService {
   private tickAllRunning(): void {
     if (this.runningTimerIds.size === 0) return;
 
-    const now = Date.now();
-    const completedTimers: TimerItem[] = [];
+    try {
+      const now = Date.now();
+      const completedTimers: TimerItem[] = [];
 
-    this.runningTimerIds.forEach((id) => {
-      const timer = this.timers.get(id);
-      if (!timer || (timer.status !== 'running' && timer.status !== 'overtime')) {
-        this.runningTimerIds.delete(id);
-        return;
-      }
+      this.runningTimerIds.forEach((id) => {
+        const timer = this.timers.get(id);
+        if (!timer || (timer.status !== 'running' && timer.status !== 'overtime')) {
+          this.runningTimerIds.delete(id);
+          return;
+        }
 
       const timerObj = timer as unknown as { lastWallClockTime?: number };
       const lastWall = timerObj.lastWallClockTime || now;
@@ -1680,15 +1809,18 @@ class TimerManagerService {
       renderKey += `${t.id}:${t.status}:${secBucket}:${alertCount}|`;
     });
 
-    if (
-      completedTimers.length > 0 ||
-      hasStopwatch ||
-      renderKey !== this.lastTickRenderKey ||
-      now - this.lastTickNotifyAt >= 250
-    ) {
-      this.lastTickRenderKey = renderKey;
-      this.lastTickNotifyAt = now;
-      this.notifySubscribers();
+      if (
+        completedTimers.length > 0 ||
+        hasStopwatch ||
+        renderKey !== this.lastTickRenderKey ||
+        now - this.lastTickNotifyAt >= 250
+      ) {
+        this.lastTickRenderKey = renderKey;
+        this.lastTickNotifyAt = now;
+        this.notifySubscribers();
+      }
+    } catch (err) {
+      console.error('[TimerManager] Tick error:', err);
     }
   }
 
@@ -1747,6 +1879,19 @@ class TimerManagerService {
     }
   }
 
+  private clearActiveTimerPointers(timerId: string, ownerList?: TimerList): void {
+    if (ownerList) {
+      if (this.activeTimerIdByList.get(ownerList.id) === timerId) {
+        this.activeTimerIdByList.set(ownerList.id, null);
+      }
+      if (ownerList.id === this.activeListId && this.activeTimerId === timerId) {
+        this.activeTimerId = null;
+      }
+    } else if (this.activeTimerId === timerId) {
+      this.activeTimerId = null;
+    }
+  }
+
   private handleTimerCompletion(timer: TimerItem): void {
     // Remote LAN client tabs must let Master handle timer completion & end actions authoritatively
     if (this.isRemoteClientMode()) {
@@ -1758,8 +1903,9 @@ class TimerManagerService {
     switch (timer.endAction) {
       case 'blackout':
         this.recordTimerStop(timer, 'completed');
-        timer.status = 'completed';
         this.runningTimerIds.delete(timer.id);
+        this.resetTimerToConfiguredDuration(timer, 'idle');
+        this.clearActiveTimerPointers(timer.id, ownerList);
         this.checkStopTicker();
         if (!ownerList || ownerList.id === this.activeListId) {
           this.triggerBlackout(true);
@@ -1767,8 +1913,8 @@ class TimerManagerService {
         break;
       case 'next_timer': {
         this.recordTimerStop(timer, 'completed');
-        timer.status = 'completed';
         this.runningTimerIds.delete(timer.id);
+        this.resetTimerToConfiguredDuration(timer, 'idle');
         if (ownerList && ownerList.timerIds.length > 0) {
           const currentIdx = ownerList.timerIds.indexOf(timer.id);
           let nextId: string | null = null;
@@ -1781,24 +1927,27 @@ class TimerManagerService {
             }
           }
           if (nextId) {
-            this.start(nextId);
+            this.start(nextId, ownerList.id);
           } else {
+            this.clearActiveTimerPointers(timer.id, ownerList);
             this.checkStopTicker();
           }
         } else {
+          this.clearActiveTimerPointers(timer.id, ownerList);
           this.checkStopTicker();
         }
         break;
       }
       case 'loop':
         this.recordTimerStop(timer, 'completed');
-        this.restart(timer.id);
+        this.restart(timer.id, ownerList?.id);
         break;
       case 'stop':
-        // If explicitly requested to stop, complete and stop ticker
+        // Reset back to configured duration and stop ticker
         this.recordTimerStop(timer, 'completed');
-        timer.status = 'completed';
         this.runningTimerIds.delete(timer.id);
+        this.resetTimerToConfiguredDuration(timer, 'idle');
+        this.clearActiveTimerPointers(timer.id, ownerList);
         this.checkStopTicker();
         break;
       case 'count_up':
@@ -2101,9 +2250,12 @@ class TimerManagerService {
       updatedAt: Date.now(),
     };
 
-    // If duration was changed and timer hasn't run, sync remaining
-    if (updates.durationSeconds !== undefined && existing.elapsedSeconds === 0) {
-      updated.remainingSeconds = updates.durationSeconds;
+    // If duration was explicitly edited, sync baseDurationSeconds and remaining when idle
+    if (updates.durationSeconds !== undefined) {
+      updated.baseDurationSeconds = updates.durationSeconds;
+      if (existing.elapsedSeconds === 0 || existing.status === 'idle' || existing.status === 'cued') {
+        updated.remainingSeconds = updates.durationSeconds;
+      }
     }
 
     // If timer type was changed while not running, prime its initial counter display
@@ -2423,6 +2575,11 @@ class TimerManagerService {
     this.activeTimerIdByList.set(listId, this.activeTimerId);
     this.cuedTimerIdByList.set(listId, this.cuedTimerId);
 
+    // Ensure inactive cues across all cue lists remain reset to their configured durations
+    this.lists.forEach((_, lid) => {
+      this.resetInactiveTimersInList(lid);
+    });
+
     // Crucial: All timers in this.runningTimerIds remain active and continue ticking uninterrupted
     this.notifySubscribers();
   }
@@ -2735,6 +2892,139 @@ class TimerManagerService {
       listName: targetList.name,
       cueCount: createdTimers.length,
     };
+  }
+
+  /**
+   * Atomically imports an AI-generated cue list into a new list tab, appends to the active list,
+   * or replaces cues in the active list (fully undoable via Ctrl+Z).
+   */
+  public importGeneratedRundown(
+    cues: Array<{
+      name: string;
+      durationSeconds: number;
+      type: TimerItem['type'];
+      endAction: TimerItem['endAction'];
+      warningSeconds?: number;
+      dangerSeconds?: number;
+      scheduledStartTime?: string;
+      colorTag?: string;
+      notes?: string;
+    }>,
+    options: { listName: string; mode: TemplateLoadMode }
+  ): { listId: string; listName: string; cueCount: number } {
+    const templateLike: ListTemplate = {
+      id: generateId('ai'),
+      name: options.listName.trim() || 'AI Rundown',
+      description: 'Generated from Run-of-Show schedule',
+      category: 'custom',
+      isBuiltIn: false,
+      createdAt: Date.now(),
+      cues: cues.map((c) => {
+        const dur = Math.max(0, Math.round(c.durationSeconds || 0));
+        const warn =
+          c.warningSeconds && c.warningSeconds > 0 && c.warningSeconds < dur
+            ? {
+                id: 'a1',
+                timeSeconds: c.warningSeconds,
+                color: '#eab308',
+                flash: false,
+                soundEnabled: false,
+                label: 'Warning',
+              }
+            : undefined;
+        const danger =
+          c.dangerSeconds && c.dangerSeconds > 0 && c.dangerSeconds < dur
+            ? {
+                id: 'a2',
+                timeSeconds: c.dangerSeconds,
+                color: '#ef4444',
+                flash: true,
+                soundEnabled: false,
+                label: 'Danger',
+              }
+            : undefined;
+        return {
+          name: c.name,
+          durationSeconds: dur,
+          type: c.type || 'countdown',
+          endAction: c.endAction || 'count_up',
+          speed: 100,
+          colorTag: c.colorTag || undefined,
+          notes: c.notes || undefined,
+          alert1: warn,
+          alert2: danger,
+        };
+      }),
+    };
+
+    const result = this.loadTemplate(templateLike, options.mode);
+
+    // Copy scheduledStartTime onto created timers if provided
+    const targetList = this.lists.get(result.listId);
+    if (targetList) {
+      const startIndex = Math.max(0, targetList.timerIds.length - cues.length);
+      const updatedTimers: TimerItem[] = [];
+      cues.forEach((cue, i) => {
+        if (!cue.scheduledStartTime) return;
+        const tid = targetList.timerIds[startIndex + i];
+        const timer = tid ? this.timers.get(tid) : undefined;
+        if (timer) {
+          timer.scheduledStartTime = cue.scheduledStartTime;
+          updatedTimers.push(timer);
+        }
+      });
+      if (updatedTimers.length > 0) {
+        storageService.saveTimersBatch(updatedTimers);
+        this.notifySubscribers();
+      }
+    }
+
+    return result;
+  }
+
+  /**
+   * Atomically applies multiple duration adjustments proposed by Live Schedule Recovery
+   * in a single undoable step.
+   */
+  public applyScheduleAdjustments(
+    adjustments: Array<{ timerId: string; suggestedDurationSeconds: number }>
+  ): number {
+    if (!adjustments.length) return 0;
+    this.pushHistory('Apply AI Schedule Recovery');
+    let applied = 0;
+
+    for (const adj of adjustments) {
+      const timer = this.timers.get(adj.timerId);
+      if (!timer) continue;
+      const clampedSec = Math.max(15, Math.round(adj.suggestedDurationSeconds));
+      if (timer.durationSeconds === clampedSec) continue;
+
+      timer.durationSeconds = clampedSec;
+      timer.baseDurationSeconds = clampedSec;
+
+      if (timer.elapsedSeconds === 0 || timer.status === 'idle' || timer.status === 'cued') {
+        timer.remainingSeconds = clampedSec;
+        timer.endTime = calculateEndTime(clampedSec, new Date());
+      } else if (timer.type === 'countdown' || timer.type === 'count_down' || timer.type === 'meeting_timer') {
+        timer.remainingSeconds = timer.durationSeconds - timer.elapsedSeconds;
+        if (timer.remainingSeconds > 0) {
+          timer.endTime = calculateEndTime(timer.remainingSeconds, new Date());
+          if (timer.status === 'overtime') {
+            timer.status = 'running';
+            (timer as unknown as { lastWallClockTime: number }).lastWallClockTime = Date.now();
+            this.runningTimerIds.add(timer.id);
+            this.ensureTickerRunning();
+          }
+        }
+      }
+      this.saveTimerToStorage(timer);
+      applied++;
+    }
+
+    if (applied > 0) {
+      this.notifySubscribers();
+    }
+    return applied;
   }
 
   /**
@@ -3407,10 +3697,8 @@ class TimerManagerService {
         if (this.activeLogIdByTimerId.has(id)) {
           this.recordTimerStop(t, 'stopped');
         }
-        t.elapsedSeconds = 0;
-        t.status = 'idle';
-        t.remainingSeconds = t.durationSeconds;
         this.runningTimerIds.delete(id);
+        this.resetTimerToConfiguredDuration(t, 'idle');
         storageService.saveTimer(t);
       }
     });

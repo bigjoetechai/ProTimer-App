@@ -58,6 +58,7 @@ export interface TimerItem {
   name: string;
   order: number;
   durationSeconds: number; // Total duration in seconds
+  baseDurationSeconds?: number; // Original configured duration before live +/- adjustments
   elapsedSeconds: number;  // Current elapsed seconds
   remainingSeconds: number; // Current remaining seconds
   type: TimerType;

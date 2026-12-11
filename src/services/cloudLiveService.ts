@@ -1,45 +1,19 @@
 /**
- * Global Real-Time Cloud Live Link Service (Firebase Firestore + Auth).
+ * Global Real-Time Cloud Live Link Service (Google Cloud Run Free-Tier Relay).
  *
- * Enables operators to generate a shareable worldwide link (`/?live=<roomId>`)
- * so remote viewers anywhere on Earth can watch the active timer, stage messages,
- * and full live schedule / cue list in real time with zero login required to view.
- *
- * Bandwidth & Quota Optimization:
- * - Never writes every second while a timer ticks.
- * - Publishes anchor state (`baseRemainingSeconds`, `baseElapsedSeconds`, `syncEpochMs`, `speed`)
- *   only when playback state, alerts, messages, or cue list items actually change,
- *   plus a gentle 30-second heartbeat while running.
- * - Remote viewers interpolate smoothly at 10Hz locally with zero drift.
+ * Works identically in compiled Electron desktop apps (Windows, macOS, Linux) and
+ * web browsers with ZERO Google/Firebase Auth popup errors:
+ * - Operator clicks "Generate Global Live Link" -> creates a room on the Cloud Run relay
+ *   and receives a per-room secret `ownerToken` held strictly in JS memory.
+ * - Remote viewers anywhere in the world open `https://<cloud-run-url>/?live=<roomId>`
+ *   on any phone, tablet, or computer and receive real-time Server-Sent Events (SSE)
+ *   updates (with automatic fallback polling & server-clock offset correction).
  */
 
-import {
-  onAuthStateChanged,
-  signInWithPopup,
-  signOut,
-  User,
-} from 'firebase/auth';
-import {
-  collection,
-  deleteDoc,
-  doc,
-  getDocs,
-  onSnapshot,
-  query,
-  serverTimestamp,
-  setDoc,
-  Timestamp,
-  Unsubscribe,
-  updateDoc,
-  where,
-  writeBatch,
-} from 'firebase/firestore';
-import { auth, db, googleProvider, handleFirestoreError, OperationType } from '../firebase';
 import { EndAction, StageMessage, TimerItem, TimerSnapshot, TimerStatus, TimerType } from '../types';
 
 export interface LiveRoomDoc {
   roomId: string;
-  ownerId: string;
   listId: string;
   listName: string;
   title: string;
@@ -69,14 +43,13 @@ export interface LiveRoomDoc {
   messageVisible: boolean;
   messageColor: string;
   messageFlash: boolean;
-  createdAt?: Timestamp | null;
-  updatedAt?: Timestamp | null;
+  createdAtMs?: number;
+  updatedAtMs?: number;
 }
 
 export interface LiveCueDoc {
   cueId: string;
   roomId: string;
-  ownerId: string;
   order: number;
   name: string;
   durationSeconds: number;
@@ -89,8 +62,6 @@ export interface LiveCueDoc {
   notes: string;
   colorTag: string;
   isPublicViewable: boolean;
-  createdAt?: Timestamp | null;
-  updatedAt?: Timestamp | null;
 }
 
 export interface LiveBroadcastInput {
@@ -117,7 +88,23 @@ export interface LiveViewerComputedState {
   isFlash: boolean;
 }
 
-const VALID_STATUSES: TimerStatus[] = ['idle', 'cued', 'running', 'paused', 'completed', 'overtime'];
+export interface CloudHealthResult {
+  ok: boolean;
+  url: string;
+  activeRooms?: number;
+  requiresRelayKey?: boolean;
+  latencyMs?: number;
+  error?: string;
+}
+
+const VALID_STATUSES: TimerStatus[] = [
+  'idle',
+  'cued',
+  'running',
+  'paused',
+  'completed',
+  'overtime',
+];
 const VALID_TYPES: TimerType[] = [
   'countdown',
   'count_up',
@@ -128,11 +115,21 @@ const VALID_TYPES: TimerType[] = [
   'spacer',
   'count_down',
 ];
-const VALID_END_ACTIONS: EndAction[] = ['stop', 'count_up', 'next_timer', 'loop', 'blackout', 'none'];
+const VALID_END_ACTIONS: EndAction[] = [
+  'stop',
+  'count_up',
+  'next_timer',
+  'loop',
+  'blackout',
+  'none',
+];
 
-const STORAGE_KEY_PUBLIC_BASE_URL = 'protimer_cloud_public_base_url_v1';
-const STORAGE_KEY_LAST_ROOM_ID = 'protimer_cloud_active_room_id_v1';
-const DEFAULT_HOSTED_VIEWER_URL = 'https://ais-pre-ol3tgmhqxp2buakyw7drd6-239683423739.europe-west3.run.app';
+const STORAGE_KEY_PUBLIC_BASE_URL = 'protimer_cloud_public_base_url_v2';
+const DEFAULT_HOSTED_VIEWER_URL =
+  (typeof import.meta !== 'undefined' &&
+    (import.meta as unknown as { env?: Record<string, string | undefined> }).env
+      ?.VITE_CLOUD_LIVE_URL?.trim()) ||
+  'https://ais-pre-ol3tgmhqxp2buakyw7drd6-239683423739.europe-west3.run.app';
 
 function clampString(val: unknown, maxLen: number, fallback = ''): string {
   const s = typeof val === 'string' ? val.trim() : fallback;
@@ -163,28 +160,26 @@ function sanitizeEndAction(raw: unknown): EndAction {
   return VALID_END_ACTIONS.includes(raw as EndAction) ? (raw as EndAction) : 'stop';
 }
 
-function generateSecureRoomId(): string {
-  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
-  const bytes = new Uint8Array(14);
-  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
-    crypto.getRandomValues(bytes);
-  } else {
-    for (let i = 0; i < bytes.length; i++) {
-      bytes[i] = Math.floor(Math.random() * 256);
+function normalizeHttpUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return null;
     }
+    return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
+  } catch {
+    return null;
   }
-  let token = '';
-  for (let i = 0; i < bytes.length; i++) {
-    token += alphabet[bytes[i] % alphabet.length];
-  }
-  return `pt_${token}`;
 }
 
 export function getPublicViewerBaseUrl(): string {
   if (typeof window !== 'undefined') {
     const saved = window.localStorage.getItem(STORAGE_KEY_PUBLIC_BASE_URL);
-    if (saved && /^https?:\/\//i.test(saved.trim())) {
-      return saved.trim().replace(/\/+$/, '');
+    const normalizedSaved = saved ? normalizeHttpUrl(saved) : null;
+    if (normalizedSaved) {
+      return normalizedSaved;
     }
     const { protocol, hostname, origin } = window.location;
     const isLocalHost =
@@ -192,19 +187,20 @@ export function getPublicViewerBaseUrl(): string {
       hostname === 'localhost' ||
       hostname === '127.0.0.1' ||
       hostname === '0.0.0.0' ||
-      hostname.endsWith('.local');
-    if (!isLocalHost && /^https?:$/i.test(protocol)) {
+      hostname.endsWith('.local') ||
+      /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[0-1])\.)/.test(hostname);
+    if (!isLocalHost && (protocol === 'https:' || protocol === 'http:')) {
       return origin.replace(/\/+$/, '');
     }
   }
-  return DEFAULT_HOSTED_VIEWER_URL;
+  return DEFAULT_HOSTED_VIEWER_URL.replace(/\/+$/, '');
 }
 
 export function setPublicViewerBaseUrl(url: string): string {
-  const cleaned = url.trim().replace(/\/+$/, '');
+  const normalized = normalizeHttpUrl(url);
   if (typeof window !== 'undefined') {
-    if (cleaned && /^https?:\/\//i.test(cleaned)) {
-      window.localStorage.setItem(STORAGE_KEY_PUBLIC_BASE_URL, cleaned);
+    if (normalized) {
+      window.localStorage.setItem(STORAGE_KEY_PUBLIC_BASE_URL, normalized);
     } else {
       window.localStorage.removeItem(STORAGE_KEY_PUBLIC_BASE_URL);
     }
@@ -212,23 +208,13 @@ export function setPublicViewerBaseUrl(url: string): string {
   return getPublicViewerBaseUrl();
 }
 
+export function getDefaultCloudServerUrl(): string {
+  return DEFAULT_HOSTED_VIEWER_URL.replace(/\/+$/, '');
+}
+
 export function buildLiveViewerUrl(roomId: string, customBaseUrl?: string): string {
-  const base = (customBaseUrl || getPublicViewerBaseUrl()).replace(/\/+$/, '');
+  const base = (customBaseUrl ? normalizeHttpUrl(customBaseUrl) : null) || getPublicViewerBaseUrl();
   return `${base}/?live=${encodeURIComponent(roomId)}`;
-}
-
-export function getSavedActiveRoomId(): string | null {
-  if (typeof window === 'undefined') return null;
-  return window.localStorage.getItem(STORAGE_KEY_LAST_ROOM_ID);
-}
-
-export function setSavedActiveRoomId(roomId: string | null): void {
-  if (typeof window === 'undefined') return;
-  if (roomId) {
-    window.localStorage.setItem(STORAGE_KEY_LAST_ROOM_ID, roomId);
-  } else {
-    window.localStorage.removeItem(STORAGE_KEY_LAST_ROOM_ID);
-  }
 }
 
 /**
@@ -296,7 +282,10 @@ export function computeLiveDisplaySeconds(
   let alertColor: string | null = null;
   let isFlash = false;
 
-  if (!isCountUpMode && (room.status === 'running' || room.status === 'overtime' || room.status === 'paused')) {
+  if (
+    !isCountUpMode &&
+    (room.status === 'running' || room.status === 'overtime' || room.status === 'paused')
+  ) {
     if (isOvertime) {
       alertLevel = 'alert2';
       alertColor = '#ef4444';
@@ -330,7 +319,12 @@ function buildStateSyncFields(input: LiveBroadcastInput) {
   const cued = input.cuedTimer || null;
   const msg = input.activeMessage || null;
   const snap = input.snapshot;
-  const durationSeconds = clampNumber(active?.durationSeconds ?? snap.durationSeconds ?? 0, 0, 864000, 0);
+  const durationSeconds = clampNumber(
+    active?.durationSeconds ?? snap.durationSeconds ?? 0,
+    0,
+    864000,
+    0
+  );
   const timerType = sanitizeTimerType(active?.type || 'countdown');
   const isCountUp = timerType === 'count_up' || timerType === 'stopwatch';
 
@@ -340,11 +334,21 @@ function buildStateSyncFields(input: LiveBroadcastInput) {
     baseElapsed = clampNumber(snap.currentSeconds ?? active?.elapsedSeconds ?? 0, 0, 864000, 0);
     baseRemaining = clampNumber(durationSeconds - baseElapsed, -864000, 864000, 0);
   } else if (snap.isOvertime) {
-    const ot = clampNumber(snap.overtimeSeconds ?? Math.abs(snap.currentSeconds || 0), 0, 864000, 0);
+    const ot = clampNumber(
+      snap.overtimeSeconds ?? Math.abs(snap.currentSeconds || 0),
+      0,
+      864000,
+      0
+    );
     baseRemaining = -ot;
     baseElapsed = clampNumber(durationSeconds + ot, 0, 864000, durationSeconds);
   } else {
-    baseRemaining = clampNumber(snap.currentSeconds ?? active?.remainingSeconds ?? durationSeconds, -864000, 864000, durationSeconds);
+    baseRemaining = clampNumber(
+      snap.currentSeconds ?? active?.remainingSeconds ?? durationSeconds,
+      -864000,
+      864000,
+      durationSeconds
+    );
     baseElapsed = clampNumber(Math.max(0, durationSeconds - baseRemaining), 0, 864000, 0);
   }
 
@@ -378,97 +382,176 @@ function buildStateSyncFields(input: LiveBroadcastInput) {
   };
 }
 
-function buildCueMutableFields(
-  timer: TimerItem,
-  order: number,
-  activeTimerId: string,
-  cuedTimerId: string,
-  globalStatus: TimerStatus,
+function buildCueListPayload(
+  roomId: string,
+  input: LiveBroadcastInput,
   isPublicViewable: boolean
-) {
-  let cueStatus: TimerStatus = sanitizeStatus(timer.status || 'idle');
-  if (timer.id === activeTimerId) {
-    cueStatus = sanitizeStatus(globalStatus);
-  } else if (timer.id === cuedTimerId && cueStatus === 'idle') {
-    cueStatus = 'cued';
-  }
+): LiveCueDoc[] {
+  const activeId = input.activeTimer?.id || input.snapshot.activeTimerId || '';
+  const cuedId = input.cuedTimer?.id || input.snapshot.cuedTimerId || '';
+  const globalStatus = sanitizeStatus(input.snapshot.status);
 
-  return {
-    order: clampNumber(order, 0, 10000, 0),
-    name: clampString(timer.name || `Cue ${order + 1}`, 160, `Cue ${order + 1}`),
-    durationSeconds: clampNumber(timer.durationSeconds, 0, 864000, 0),
-    type: sanitizeTimerType(timer.type),
-    endAction: sanitizeEndAction(timer.endAction),
-    status: cueStatus,
-    startTime: clampString(timer.startTime || '', 32, ''),
-    endTime: clampString(timer.endTime || '', 32, ''),
-    scheduledStartTime: clampString(timer.scheduledStartTime || '', 32, ''),
-    notes: clampString(timer.notes || '', 500, ''),
-    colorTag: clampString(timer.colorTag || '', 24, ''),
-    isPublicViewable: Boolean(isPublicViewable),
-  };
+  return input.timers.slice(0, 200).map((timer, idx) => {
+    let cueStatus: TimerStatus = sanitizeStatus(timer.status || 'idle');
+    if (timer.id === activeId) {
+      cueStatus = globalStatus;
+    } else if (timer.id === cuedId && cueStatus === 'idle') {
+      cueStatus = 'cued';
+    }
+
+    return {
+      cueId: sanitizeId(timer.id, `cue_${idx}`),
+      roomId,
+      order: idx,
+      name: clampString(timer.name || `Cue ${idx + 1}`, 160, `Cue ${idx + 1}`),
+      durationSeconds: clampNumber(timer.durationSeconds, 0, 864000, 0),
+      type: sanitizeTimerType(timer.type),
+      endAction: sanitizeEndAction(timer.endAction),
+      status: cueStatus,
+      startTime: clampString(timer.startTime || '', 32, ''),
+      endTime: clampString(timer.endTime || '', 32, ''),
+      scheduledStartTime: clampString(timer.scheduledStartTime || '', 32, ''),
+      notes: clampString(timer.notes || '', 500, ''),
+      colorTag: clampString(timer.colorTag || '', 24, ''),
+      isPublicViewable: Boolean(isPublicViewable),
+    };
+  });
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = 8000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    window.clearTimeout(timer);
+  }
 }
 
 class CloudLiveService {
+  // Per-room owner tokens & optional relay key held strictly in JS memory (never localStorage)
+  private ownerTokensByRoom = new Map<string, string>();
+  private sessionRooms = new Map<string, LiveRoomDoc>();
+  private viewerCountByRoom = new Map<string, number>();
+  private relayAccessKey = '';
+
   private lastStateSignatureByRoom = new Map<string, string>();
+  private lastCuesSignatureByRoom = new Map<string, string>();
   private lastSyncEpochByRoom = new Map<string, number>();
-  private lastAnchorByRoom = new Map<string, { baseRemaining: number; baseElapsed: number; speed: number; type: TimerType; epochMs: number }>();
-  private syncedCueSnapshotsByRoom = new Map<string, Map<string, string>>();
+  private lastAnchorByRoom = new Map<
+    string,
+    {
+      baseRemaining: number;
+      baseElapsed: number;
+      speed: number;
+      type: TimerType;
+      epochMs: number;
+    }
+  >();
   private syncInFlightByRoom = new Map<string, boolean>();
+  private viewerListeners = new Set<(roomId: string, count: number) => void>();
 
-  public getCurrentUser(): User | null {
-    return auth.currentUser;
+  public getRelayAccessKey(): string {
+    return this.relayAccessKey;
   }
 
-  public subscribeAuth(callback: (user: User | null) => void): Unsubscribe {
-    return onAuthStateChanged(auth, callback);
+  public setRelayAccessKey(key: string): void {
+    this.relayAccessKey = key.trim();
   }
 
-  public async signInWithGoogle(): Promise<User> {
-    const result = await signInWithPopup(auth, googleProvider);
-    return result.user;
+  public getViewerCount(roomId: string): number {
+    return this.viewerCountByRoom.get(roomId) ?? 0;
   }
 
-  public async signOutGoogle(): Promise<void> {
-    this.clearCaches();
-    await signOut(auth);
+  public subscribeViewerCount(listener: (roomId: string, count: number) => void): () => void {
+    this.viewerListeners.add(listener);
+    return () => {
+      this.viewerListeners.delete(listener);
+    };
   }
 
-  private clearCaches(): void {
-    this.lastStateSignatureByRoom.clear();
-    this.lastSyncEpochByRoom.clear();
-    this.lastAnchorByRoom.clear();
-    this.syncedCueSnapshotsByRoom.clear();
-    this.syncInFlightByRoom.clear();
+  private emitViewerCount(roomId: string, count: number): void {
+    if (this.viewerCountByRoom.get(roomId) === count) return;
+    this.viewerCountByRoom.set(roomId, count);
+    this.viewerListeners.forEach((fn) => {
+      try {
+        fn(roomId, count);
+      } catch {
+        // Ignore listener error
+      }
+    });
   }
 
-  private requireVerifiedUser(): User {
-    const user = auth.currentUser;
-    if (!user) {
-      throw new Error('Please sign in with Google to create or broadcast a global live link.');
+  public listSessionRooms(): LiveRoomDoc[] {
+    return Array.from(this.sessionRooms.values()).sort(
+      (a, b) => (b.updatedAtMs ?? b.syncEpochMs ?? 0) - (a.updatedAtMs ?? a.syncEpochMs ?? 0)
+    );
+  }
+
+  private buildHeaders(ownerToken?: string): Record<string, string> {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (ownerToken) {
+      headers.Authorization = `Bearer ${ownerToken}`;
     }
-    if (!user.emailVerified) {
-      throw new Error('Your Google account email must be verified to publish live broadcast links.');
+    if (this.relayAccessKey) {
+      headers['X-ProTimer-Relay-Key'] = this.relayAccessKey;
     }
-    return user;
+    return headers;
   }
 
-  public async listMyRooms(): Promise<LiveRoomDoc[]> {
-    const user = this.requireVerifiedUser();
-    const path = 'liveRooms';
+  public async testCloudServerConnection(customBaseUrl?: string): Promise<CloudHealthResult> {
+    const base =
+      (customBaseUrl ? normalizeHttpUrl(customBaseUrl) : null) || getPublicViewerBaseUrl();
+    const start = performance.now();
     try {
-      const q = query(collection(db, 'liveRooms'), where('ownerId', '==', user.uid));
-      const snap = await getDocs(q);
-      const rooms = snap.docs.map((d) => d.data() as LiveRoomDoc);
-      rooms.sort((a, b) => {
-        const ta = a.updatedAt?.toMillis?.() ?? a.syncEpochMs ?? 0;
-        const tb = b.updatedAt?.toMillis?.() ?? b.syncEpochMs ?? 0;
-        return tb - ta;
-      });
-      return rooms;
-    } catch (error) {
-      handleFirestoreError(error, OperationType.LIST, path);
-      return [];
+      const res = await fetchWithTimeout(`${base}/api/cloud/health`, { method: 'GET' }, 7000);
+      const latencyMs = Math.round(performance.now() - start);
+      if (!res.ok) {
+        return {
+          ok: false,
+          url: base,
+          latencyMs,
+          error: `Server responded with HTTP ${res.status}. Make sure this URL hosts ProTimer Cloud Live.`,
+        };
+      }
+      const data = (await res.json()) as {
+        ok?: boolean;
+        service?: string;
+        activeRooms?: number;
+        requiresRelayKey?: boolean;
+      };
+      if (!data?.ok || data.service !== 'protimer-cloud-live') {
+        return {
+          ok: false,
+          url: base,
+          latencyMs,
+          error: 'Endpoint responded, but it is not running the ProTimer Cloud Live relay.',
+        };
+      }
+      return {
+        ok: true,
+        url: base,
+        activeRooms: data.activeRooms ?? 0,
+        requiresRelayKey: Boolean(data.requiresRelayKey),
+        latencyMs,
+      };
+    } catch (err) {
+      const isAbort = err instanceof Error && err.name === 'AbortError';
+      return {
+        ok: false,
+        url: base,
+        error: isAbort
+          ? 'Connection timed out. Check your internet connection or Cloud Run URL.'
+          : err instanceof Error
+          ? err.message
+          : 'Unable to reach Cloud Live server.',
+      };
     }
   }
 
@@ -477,73 +560,59 @@ class CloudLiveService {
     showSchedule: boolean;
     input: LiveBroadcastInput;
   }): Promise<LiveRoomDoc> {
-    const user = this.requireVerifiedUser();
-    const roomId = generateSecureRoomId();
-    const roomPath = `liveRooms/${roomId}`;
+    const base = getPublicViewerBaseUrl();
     const stateFields = buildStateSyncFields(params.input);
+    const cues = buildCueListPayload('pending', params.input, Boolean(params.showSchedule));
 
-    const payload = {
-      roomId,
-      ownerId: user.uid,
-      title: clampString(params.title || params.input.listName || 'ProTimer Live', 140, 'ProTimer Live'),
-      isLive: true,
-      showSchedule: Boolean(params.showSchedule),
-      ...stateFields,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
+    const res = await fetchWithTimeout(
+      `${base}/api/cloud/rooms`,
+      {
+        method: 'POST',
+        headers: this.buildHeaders(),
+        body: JSON.stringify({
+          title: clampString(params.title || params.input.listName || 'ProTimer Live', 140, 'ProTimer Live'),
+          isLive: true,
+          showSchedule: Boolean(params.showSchedule),
+          state: stateFields,
+          cues,
+        }),
+      },
+      10000
+    );
+
+    const payload = (await res.json().catch(() => ({}))) as {
+      room?: LiveRoomDoc;
+      ownerToken?: string;
+      viewerCount?: number;
+      error?: string;
     };
 
-    try {
-      await setDoc(doc(db, 'liveRooms', roomId), payload);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, roomPath);
+    if (!res.ok || !payload.room || !payload.ownerToken) {
+      throw new Error(
+        payload.error ||
+          `Could not create Global Live link (HTTP ${res.status}). Check your Cloud Server URL.`
+      );
     }
 
-    const cueMap = new Map<string, string>();
-    this.syncedCueSnapshotsByRoom.set(roomId, cueMap);
-    await this.syncCues(roomId, user.uid, params.input, true && Boolean(params.showSchedule));
+    const room = payload.room;
+    this.ownerTokensByRoom.set(room.roomId, payload.ownerToken);
+    this.sessionRooms.set(room.roomId, room);
+    this.emitViewerCount(room.roomId, payload.viewerCount ?? 0);
 
-    const createdAtEpoch = Date.now();
-    this.lastStateSignatureByRoom.set(roomId, this.computeRoomStateSignature(stateFields));
-    this.lastSyncEpochByRoom.set(roomId, createdAtEpoch);
-    this.lastAnchorByRoom.set(roomId, {
+    const now = Date.now();
+    const syncedCues = buildCueListPayload(room.roomId, params.input, Boolean(params.showSchedule));
+    this.lastStateSignatureByRoom.set(room.roomId, this.computeRoomStateSignature(stateFields));
+    this.lastCuesSignatureByRoom.set(room.roomId, JSON.stringify(syncedCues));
+    this.lastSyncEpochByRoom.set(room.roomId, now);
+    this.lastAnchorByRoom.set(room.roomId, {
       baseRemaining: stateFields.baseRemainingSeconds,
       baseElapsed: stateFields.baseElapsedSeconds,
       speed: stateFields.speed,
       type: stateFields.activeTimerType,
-      epochMs: createdAtEpoch,
+      epochMs: now,
     });
-    setSavedActiveRoomId(roomId);
 
-    return {
-      ...payload,
-      createdAt: null,
-      updatedAt: null,
-    } as LiveRoomDoc;
-  }
-
-  /**
-   * Hydrates local cue ID cache for an existing room before syncing updates,
-   * ensuring existing cues use updateDoc (preserving immutable createdAt)
-   * and new cues use setDoc.
-   */
-  public async attachExistingRoom(roomId: string): Promise<void> {
-    const user = this.requireVerifiedUser();
-    if (this.syncedCueSnapshotsByRoom.has(roomId)) return;
-
-    const cuesPath = `liveRooms/${roomId}/cues`;
-    try {
-      const q = query(collection(db, 'liveRooms', roomId, 'cues'), where('ownerId', '==', user.uid));
-      const snap = await getDocs(q);
-      const map = new Map<string, string>();
-      snap.forEach((docSnap) => {
-        const data = docSnap.data() as LiveCueDoc;
-        map.set(docSnap.id, this.computeCueSignature(data));
-      });
-      this.syncedCueSnapshotsByRoom.set(roomId, map);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.LIST, cuesPath);
-    }
+    return room;
   }
 
   public async updateRoomSettings(
@@ -555,90 +624,73 @@ class CloudLiveService {
       listId?: string;
       listName?: string;
     },
-    currentRoom?: Pick<LiveRoomDoc, 'isLive' | 'showSchedule'>
-  ): Promise<void> {
-    const user = this.requireVerifiedUser();
-    const roomPath = `liveRooms/${roomId}`;
+    currentRoom?: LiveRoomDoc
+  ): Promise<LiveRoomDoc> {
+    const token = this.ownerTokensByRoom.get(roomId);
+    if (!token) {
+      throw new Error('Room session expired. Generate a new Global Live link to continue.');
+    }
+    const base = getPublicViewerBaseUrl();
+    const res = await fetchWithTimeout(
+      `${base}/api/cloud/rooms/${encodeURIComponent(roomId)}`,
+      {
+        method: 'PUT',
+        headers: this.buildHeaders(token),
+        body: JSON.stringify({
+          ...updates,
+          allowRecreate: true,
+        }),
+      },
+      8000
+    );
 
-    const patch: Record<string, unknown> = {
-      updatedAt: serverTimestamp(),
+    const payload = (await res.json().catch(() => ({}))) as {
+      room?: LiveRoomDoc;
+      viewerCount?: number;
+      error?: string;
     };
-    if (updates.title !== undefined) {
-      patch.title = clampString(updates.title || 'ProTimer Live', 140, 'ProTimer Live');
-    }
-    if (updates.listId !== undefined) {
-      patch.listId = clampString(updates.listId || 'default', 128, 'default');
-    }
-    if (updates.listName !== undefined) {
-      patch.listName = clampString(updates.listName || 'Main List', 120, 'Main List');
-    }
-    if (updates.isLive !== undefined) {
-      patch.isLive = Boolean(updates.isLive);
-    }
-    if (updates.showSchedule !== undefined) {
-      patch.showSchedule = Boolean(updates.showSchedule);
+    if (!res.ok || !payload.room) {
+      throw new Error(payload.error || `Failed to update broadcast settings (HTTP ${res.status}).`);
     }
 
-    try {
-      await updateDoc(doc(db, 'liveRooms', roomId), patch);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, roomPath);
+    const updated: LiveRoomDoc = { ...(currentRoom || {}), ...payload.room };
+    this.sessionRooms.set(roomId, updated);
+    if (typeof payload.viewerCount === 'number') {
+      this.emitViewerCount(roomId, payload.viewerCount);
     }
-
-    // Sync cue visibility immediately when isLive or showSchedule changes
-    if (updates.isLive !== undefined || updates.showSchedule !== undefined) {
-      const nextIsLive = updates.isLive ?? currentRoom?.isLive ?? true;
-      const nextShowSchedule = updates.showSchedule ?? currentRoom?.showSchedule ?? true;
-      const nextPublic = Boolean(nextIsLive && nextShowSchedule);
-
-      const cuesPath = `liveRooms/${roomId}/cues`;
-      try {
-        const q = query(collection(db, 'liveRooms', roomId, 'cues'), where('ownerId', '==', user.uid));
-        const snap = await getDocs(q);
-        const docs = snap.docs;
-        for (let i = 0; i < docs.length; i += 400) {
-          const batch = writeBatch(db);
-          docs.slice(i, i + 400).forEach((d) => {
-            batch.update(d.ref, {
-              isPublicViewable: nextPublic,
-              updatedAt: serverTimestamp(),
-            });
-          });
-          await batch.commit();
-        }
-        // Reset cue signature cache so next sync reflects updated visibility
-        this.syncedCueSnapshotsByRoom.delete(roomId);
-      } catch (error) {
-        handleFirestoreError(error, OperationType.UPDATE, cuesPath);
-      }
-    }
+    return updated;
   }
 
   public async syncLiveState(
     roomId: string,
     input: LiveBroadcastInput,
-    options: { isLive: boolean; showSchedule: boolean; force?: boolean }
+    options: { isLive: boolean; showSchedule: boolean; title?: string; force?: boolean }
   ): Promise<void> {
-    const user = auth.currentUser;
-    if (!user || !user.emailVerified || !options.isLive) return;
+    if (!options.isLive) return;
+    const token = this.ownerTokensByRoom.get(roomId);
+    if (!token) return;
     if (this.syncInFlightByRoom.get(roomId)) return;
 
     const stateFields = buildStateSyncFields(input);
-    const sig = this.computeRoomStateSignature(stateFields);
-    const prevSig = this.lastStateSignatureByRoom.get(roomId);
+    const cues = buildCueListPayload(roomId, input, Boolean(options.isLive && options.showSchedule));
+    const stateSig = this.computeRoomStateSignature(stateFields);
+    const cuesSig = JSON.stringify(cues);
+
+    const prevStateSig = this.lastStateSignatureByRoom.get(roomId);
+    const prevCuesSig = this.lastCuesSignatureByRoom.get(roomId);
     const lastSyncMs = this.lastSyncEpochByRoom.get(roomId) || 0;
     const now = Date.now();
     const isRunning = stateFields.status === 'running' || stateFields.status === 'overtime';
-    const heartbeatDue = isRunning && now - lastSyncMs >= 30000;
+    const heartbeatDue = isRunning && now - lastSyncMs >= 25000;
 
-    // Detect operator Restart / seek / manual time jump while running (> 1.5s drift from predicted anchor)
     let anchorJumped = false;
     if (isRunning) {
       const prevAnchor = this.lastAnchorByRoom.get(roomId);
       if (prevAnchor) {
-        const dtSec = Math.max(0, (now - prevAnchor.epochMs) / 1000) * (prevAnchor.speed || 1);
+        const dtSec = Math.max(0, (now - prevAnchor.epochMs) / 1000) * ((prevAnchor.speed || 100) / 100);
         const isUp =
-          stateFields.activeTimerType === 'count_up' || stateFields.activeTimerType === 'stopwatch';
+          stateFields.activeTimerType === 'count_up' ||
+          stateFields.activeTimerType === 'stopwatch';
         const predicted = isUp
           ? prevAnchor.baseElapsed + dtSec
           : prevAnchor.baseRemaining - dtSec;
@@ -649,174 +701,262 @@ class CloudLiveService {
       }
     }
 
-    // Also check if cue list changed even if active timer state didn't
-    const cuesNeedSync = this.hasCueDiff(roomId, input, options.isLive && options.showSchedule);
+    const cuesChanged = cuesSig !== prevCuesSig;
+    const stateChanged = stateSig !== prevStateSig;
 
-    if (!options.force && sig === prevSig && !heartbeatDue && !anchorJumped && !cuesNeedSync) {
+    if (!options.force && !stateChanged && !cuesChanged && !heartbeatDue && !anchorJumped) {
       return;
     }
 
     this.syncInFlightByRoom.set(roomId, true);
     try {
-      if (!this.syncedCueSnapshotsByRoom.has(roomId)) {
-        await this.attachExistingRoom(roomId);
+      const base = getPublicViewerBaseUrl();
+      const bodyPayload: Record<string, unknown> = {
+        isLive: options.isLive,
+        showSchedule: options.showSchedule,
+        state: stateFields,
+        allowRecreate: true,
+      };
+      if (options.title) {
+        bodyPayload.title = options.title;
+      }
+      if (options.force || cuesChanged || heartbeatDue) {
+        bodyPayload.cues = cues;
       }
 
-      if (options.force || sig !== prevSig || heartbeatDue || anchorJumped) {
-        const roomPath = `liveRooms/${roomId}`;
-        try {
-          await updateDoc(doc(db, 'liveRooms', roomId), {
-            ...stateFields,
-            updatedAt: serverTimestamp(),
-          });
-          this.lastStateSignatureByRoom.set(roomId, sig);
-          this.lastSyncEpochByRoom.set(roomId, now);
-          this.lastAnchorByRoom.set(roomId, {
-            baseRemaining: stateFields.baseRemainingSeconds,
-            baseElapsed: stateFields.baseElapsedSeconds,
-            speed: stateFields.speed,
-            type: stateFields.activeTimerType,
-            epochMs: now,
-          });
-        } catch (error) {
-          handleFirestoreError(error, OperationType.UPDATE, roomPath, { rethrow: false });
-          return;
+      const res = await fetchWithTimeout(
+        `${base}/api/cloud/rooms/${encodeURIComponent(roomId)}`,
+        {
+          method: 'PUT',
+          headers: this.buildHeaders(token),
+          body: JSON.stringify(bodyPayload),
+        },
+        8000
+      );
+
+      if (res.ok) {
+        const data = (await res.json().catch(() => ({}))) as {
+          room?: LiveRoomDoc;
+          viewerCount?: number;
+        };
+        if (data.room) {
+          this.sessionRooms.set(roomId, data.room);
         }
+        if (typeof data.viewerCount === 'number') {
+          this.emitViewerCount(roomId, data.viewerCount);
+        }
+        this.lastStateSignatureByRoom.set(roomId, stateSig);
+        if (bodyPayload.cues) {
+          this.lastCuesSignatureByRoom.set(roomId, cuesSig);
+        }
+        this.lastSyncEpochByRoom.set(roomId, now);
+        this.lastAnchorByRoom.set(roomId, {
+          baseRemaining: stateFields.baseRemainingSeconds,
+          baseElapsed: stateFields.baseElapsedSeconds,
+          speed: stateFields.speed,
+          type: stateFields.activeTimerType,
+          epochMs: now,
+        });
       }
-
-      await this.syncCues(roomId, user.uid, input, options.isLive && options.showSchedule);
+    } catch {
+      // Transient network drop: next state change or 25s heartbeat automatically recovers
     } finally {
       this.syncInFlightByRoom.set(roomId, false);
     }
   }
 
   public async deleteLiveRoom(roomId: string): Promise<void> {
-    const user = this.requireVerifiedUser();
-    const cuesPath = `liveRooms/${roomId}/cues`;
-    try {
-      const q = query(collection(db, 'liveRooms', roomId, 'cues'), where('ownerId', '==', user.uid));
-      const snap = await getDocs(q);
-      const docs = snap.docs;
-      for (let i = 0; i < docs.length; i += 400) {
-        const batch = writeBatch(db);
-        docs.slice(i, i + 400).forEach((d) => batch.delete(d.ref));
-        await batch.commit();
+    const token = this.ownerTokensByRoom.get(roomId);
+    if (token) {
+      const base = getPublicViewerBaseUrl();
+      try {
+        await fetchWithTimeout(
+          `${base}/api/cloud/rooms/${encodeURIComponent(roomId)}`,
+          {
+            method: 'DELETE',
+            headers: this.buildHeaders(token),
+          },
+          6000
+        );
+      } catch {
+        // Proceed with local cleanup even if server already scaled down
       }
-    } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, cuesPath);
     }
-
-    const roomPath = `liveRooms/${roomId}`;
-    try {
-      await deleteDoc(doc(db, 'liveRooms', roomId));
-    } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, roomPath);
-    }
-
+    this.ownerTokensByRoom.delete(roomId);
+    this.sessionRooms.delete(roomId);
+    this.viewerCountByRoom.delete(roomId);
     this.lastStateSignatureByRoom.delete(roomId);
+    this.lastCuesSignatureByRoom.delete(roomId);
     this.lastSyncEpochByRoom.delete(roomId);
     this.lastAnchorByRoom.delete(roomId);
-    this.syncedCueSnapshotsByRoom.delete(roomId);
-    if (getSavedActiveRoomId() === roomId) {
-      setSavedActiveRoomId(null);
-    }
   }
 
   /**
-   * Real-time viewer subscription for anyone opening `/?live=<roomId>` anywhere in the world.
+   * Real-time viewer subscription for anyone opening `/?live=<roomId>` on any phone or computer.
+   * Uses SSE from the hosting Cloud Run origin with automatic fallback polling and clock-skew correction.
    */
   public subscribeToLiveRoom(
     roomId: string,
     callbacks: {
-      onRoom: (room: LiveRoomDoc | null) => void;
+      onRoom: (room: LiveRoomDoc | null, meta?: { viewerCount: number; clockOffsetMs: number }) => void;
       onCues: (cues: LiveCueDoc[]) => void;
       onError: (code: 'not-found-or-ended' | 'network' | 'unknown', message: string) => void;
     }
   ): () => void {
     const cleanRoomId = sanitizeId(roomId, 'room');
-    const roomPath = `liveRooms/${cleanRoomId}`;
-    const cuesPath = `liveRooms/${cleanRoomId}/cues`;
+    // Remote viewer always talks to its own origin when served from Cloud Run,
+    // falling back to configured Cloud URL only on file://
+    const originBase =
+      typeof window !== 'undefined' &&
+      (window.location.protocol === 'https:' || window.location.protocol === 'http:')
+        ? window.location.origin.replace(/\/+$/, '')
+        : getPublicViewerBaseUrl();
 
-    let unsubCues: Unsubscribe | null = null;
-    let cuesAttached = false;
+    let closed = false;
+    let eventSource: EventSource | null = null;
+    let pollTimer: number | null = null;
+    let lastMessageMs = 0;
+    let receivedInitial = false;
+    let pollInFlight = false;
 
-    const attachCues = () => {
-      if (cuesAttached) return;
-      cuesAttached = true;
-      const q = query(
-        collection(db, 'liveRooms', cleanRoomId, 'cues'),
-        where('isPublicViewable', '==', true)
-      );
-      unsubCues = onSnapshot(
-        q,
-        (snapshot) => {
-          const cues = snapshot.docs
-            .map((d) => d.data() as LiveCueDoc)
-            .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-          callbacks.onCues(cues);
-        },
-        (error) => {
-          handleFirestoreError(error, OperationType.LIST, cuesPath, { rethrow: false });
-          callbacks.onCues([]);
-        }
-      );
-    };
+    const applyPayload = (data: {
+      type?: string;
+      room?: LiveRoomDoc | null;
+      cues?: LiveCueDoc[];
+      viewerCount?: number;
+      serverTimeMs?: number;
+    }) => {
+      if (closed) return;
+      lastMessageMs = Date.now();
+      receivedInitial = true;
 
-    const detachCues = () => {
-      if (unsubCues) {
-        unsubCues();
-        unsubCues = null;
+      if (data.type === 'ROOM_DELETED') {
+        callbacks.onRoom(null);
+        callbacks.onCues([]);
+        callbacks.onError('not-found-or-ended', 'This live timer broadcast has ended.');
+        return;
       }
-      cuesAttached = false;
+
+      const clockOffsetMs =
+        typeof data.serverTimeMs === 'number' && Number.isFinite(data.serverTimeMs)
+          ? data.serverTimeMs - Date.now()
+          : 0;
+      const room = data.room ?? null;
+      callbacks.onRoom(room, {
+        viewerCount: typeof data.viewerCount === 'number' ? data.viewerCount : 1,
+        clockOffsetMs,
+      });
+      if (room && room.isLive && room.showSchedule && Array.isArray(data.cues)) {
+        callbacks.onCues([...data.cues].sort((a, b) => (a.order ?? 0) - (b.order ?? 0)));
+      } else {
+        callbacks.onCues([]);
+      }
     };
 
-    const unsubRoom = onSnapshot(
-      doc(db, 'liveRooms', cleanRoomId),
-      (snap) => {
-        if (!snap.exists()) {
-          detachCues();
+    const fetchSnapshot = async () => {
+      if (closed || pollInFlight) return;
+      pollInFlight = true;
+      try {
+        const res = await fetchWithTimeout(
+          `${originBase}/api/cloud/rooms/${encodeURIComponent(cleanRoomId)}`,
+          { method: 'GET', cache: 'no-store' },
+          7000
+        );
+        if (closed) return;
+        if (res.status === 404) {
           callbacks.onRoom(null);
-          callbacks.onError('not-found-or-ended', 'This live timer link does not exist or has ended.');
-          return;
-        }
-        const room = snap.data() as LiveRoomDoc;
-        callbacks.onRoom(room);
-        if (room.isLive && room.showSchedule) {
-          attachCues();
-        } else {
-          detachCues();
           callbacks.onCues([]);
-        }
-      },
-      (error) => {
-        handleFirestoreError(error, OperationType.GET, roomPath, { rethrow: false });
-        detachCues();
-        const msg = error instanceof Error ? error.message : String(error);
-        if (msg.toLowerCase().includes('permission') || msg.toLowerCase().includes('insufficient')) {
           callbacks.onError(
             'not-found-or-ended',
-            'This broadcast is currently offline or paused by the operator.'
+            'This live timer link does not exist or has ended.'
           );
-        } else if (msg.toLowerCase().includes('offline') || msg.toLowerCase().includes('network')) {
-          callbacks.onError('network', 'Unable to reach live sync servers. Check your internet connection.');
-        } else {
-          callbacks.onError('unknown', msg);
+          return;
         }
+        if (!res.ok) {
+          if (!receivedInitial) {
+            callbacks.onError('network', 'Unable to connect to the live timer server.');
+          }
+          return;
+        }
+        const json = await res.json();
+        applyPayload(json);
+      } catch {
+        if (!closed && !receivedInitial) {
+          callbacks.onError(
+            'network',
+            'Unable to reach the live broadcast server. Check your internet connection.'
+          );
+        }
+      } finally {
+        pollInFlight = false;
       }
-    );
+    };
+
+    const connectSse = () => {
+      if (closed || typeof EventSource === 'undefined') return;
+      try {
+        const es = new EventSource(
+          `${originBase}/api/cloud/rooms/${encodeURIComponent(cleanRoomId)}/stream`
+        );
+        eventSource = es;
+        es.onmessage = (evt) => {
+          try {
+            const parsed = JSON.parse(evt.data);
+            applyPayload(parsed);
+          } catch {
+            // Ignore malformed frame
+          }
+        };
+        es.onerror = () => {
+          // Let EventSource auto-retry; immediately trigger a snapshot check if we never loaded
+          if (!receivedInitial) {
+            void fetchSnapshot();
+          }
+        };
+      } catch {
+        void fetchSnapshot();
+      }
+    };
+
+    // Fetch snapshot immediately for instant first paint + open SSE stream for push updates
+    void fetchSnapshot();
+    connectSse();
+
+    // Gentle fallback poll ONLY if SSE has been silent > 8s (e.g. corporate mobile firewall)
+    pollTimer = window.setInterval(() => {
+      if (closed) return;
+      const sseOpen = eventSource?.readyState === EventSource.OPEN;
+      if (!sseOpen || Date.now() - lastMessageMs > 28000) {
+        void fetchSnapshot();
+      }
+    }, 5000);
+
+    const handleBeforeUnload = () => {
+      if (eventSource) {
+        eventSource.close();
+        eventSource = null;
+      }
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
 
     return () => {
-      unsubRoom();
-      detachCues();
+      closed = true;
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      if (eventSource) {
+        eventSource.close();
+        eventSource = null;
+      }
+      if (pollTimer !== null) {
+        window.clearInterval(pollTimer);
+        pollTimer = null;
+      }
     };
   }
 
   private computeRoomStateSignature(fields: ReturnType<typeof buildStateSyncFields>): string {
-    // Exclude syncEpochMs and ignore trivial 1-second ticking drift while running so we don't spam Firestore
     const isRunning = fields.status === 'running' || fields.status === 'overtime';
     const anchorKey = isRunning
-      ? // Only treat baseRemainingSeconds as changed during running if operator jumped/adjusted duration (> 1.5s drift)
-        Math.round(fields.durationSeconds)
+      ? Math.round(fields.durationSeconds)
       : Math.round(fields.baseRemainingSeconds * 10) / 10;
 
     return JSON.stringify([
@@ -845,143 +985,6 @@ class CloudLiveService {
       fields.messageColor,
       fields.messageFlash,
     ]);
-  }
-
-  private computeCueSignature(cue: Omit<LiveCueDoc, 'cueId' | 'roomId' | 'ownerId' | 'createdAt' | 'updatedAt'>): string {
-    return JSON.stringify([
-      cue.order,
-      cue.name,
-      cue.durationSeconds,
-      cue.type,
-      cue.endAction,
-      cue.status,
-      cue.startTime,
-      cue.endTime,
-      cue.scheduledStartTime,
-      cue.notes,
-      cue.colorTag,
-      cue.isPublicViewable,
-    ]);
-  }
-
-  private hasCueDiff(roomId: string, input: LiveBroadcastInput, isPublicViewable: boolean): boolean {
-    const existingMap = this.syncedCueSnapshotsByRoom.get(roomId);
-    if (!existingMap) return true;
-    const activeId = input.activeTimer?.id || input.snapshot.activeTimerId || '';
-    const cuedId = input.cuedTimer?.id || input.snapshot.cuedTimerId || '';
-    const timers = input.timers.slice(0, 200);
-    if (existingMap.size !== timers.length) return true;
-    for (let idx = 0; idx < timers.length; idx++) {
-      const t = timers[idx];
-      const cueId = sanitizeId(t.id, `cue_${idx}`);
-      const fields = buildCueMutableFields(t, idx, activeId, cuedId, input.snapshot.status, isPublicViewable);
-      if (existingMap.get(cueId) !== this.computeCueSignature(fields)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  private async syncCues(
-    roomId: string,
-    ownerId: string,
-    input: LiveBroadcastInput,
-    isPublicViewable: boolean
-  ): Promise<void> {
-    const existingMap = this.syncedCueSnapshotsByRoom.get(roomId) || new Map<string, string>();
-    const activeId = input.activeTimer?.id || input.snapshot.activeTimerId || '';
-    const cuedId = input.cuedTimer?.id || input.snapshot.cuedTimerId || '';
-    const timers = input.timers.slice(0, 200);
-
-    const nextIds = new Set<string>();
-    const ops: Array<() => void> = [];
-    const nextMap = new Map<string, string>(existingMap);
-
-    type BatchOp =
-      | { kind: 'create'; cueId: string; data: Record<string, unknown>; sig: string }
-      | { kind: 'update'; cueId: string; data: Record<string, unknown>; sig: string }
-      | { kind: 'delete'; cueId: string };
-
-    const batchOps: BatchOp[] = [];
-
-    timers.forEach((timer, idx) => {
-      const cueId = sanitizeId(timer.id, `cue_${idx}`);
-      nextIds.add(cueId);
-      const mutable = buildCueMutableFields(
-        timer,
-        idx,
-        activeId,
-        cuedId,
-        input.snapshot.status,
-        isPublicViewable
-      );
-      const sig = this.computeCueSignature(mutable);
-
-      if (!existingMap.has(cueId)) {
-        batchOps.push({
-          kind: 'create',
-          cueId,
-          sig,
-          data: {
-            cueId,
-            roomId,
-            ownerId,
-            ...mutable,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          },
-        });
-      } else if (existingMap.get(cueId) !== sig) {
-        batchOps.push({
-          kind: 'update',
-          cueId,
-          sig,
-          data: {
-            ...mutable,
-            updatedAt: serverTimestamp(),
-          },
-        });
-      }
-    });
-
-    for (const oldCueId of existingMap.keys()) {
-      if (!nextIds.has(oldCueId)) {
-        batchOps.push({ kind: 'delete', cueId: oldCueId });
-      }
-    }
-
-    if (batchOps.length === 0) return;
-
-    const cuesPath = `liveRooms/${roomId}/cues`;
-    try {
-      for (let i = 0; i < batchOps.length; i += 350) {
-        const chunk = batchOps.slice(i, i + 350);
-        const batch = writeBatch(db);
-        for (const op of chunk) {
-          const ref = doc(db, 'liveRooms', roomId, 'cues', op.cueId);
-          if (op.kind === 'create') {
-            batch.set(ref, op.data);
-          } else if (op.kind === 'update') {
-            batch.update(ref, op.data);
-          } else {
-            batch.delete(ref);
-          }
-        }
-        await batch.commit();
-
-        for (const op of chunk) {
-          if (op.kind === 'delete') {
-            nextMap.delete(op.cueId);
-          } else {
-            nextMap.set(op.cueId, op.sig);
-          }
-        }
-      }
-      this.syncedCueSnapshotsByRoom.set(roomId, nextMap);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, cuesPath, { rethrow: false });
-    }
-    void ops;
   }
 }
 

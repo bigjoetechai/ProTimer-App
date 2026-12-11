@@ -6,6 +6,7 @@ copyright: Copyright © 2026 Bigjoe Technology
 npmRebuild: false
 buildDependenciesFromSource: false
 beforePack: scripts/prepare-build-assets.cjs
+afterPack: scripts/mac-sign.cjs
 
 directories:
   buildResources: build

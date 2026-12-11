@@ -19,10 +19,13 @@ import {
   ArrowUpDown,
   ArrowUp,
   ArrowDown,
+  BarChart3,
+  Loader2,
 } from 'lucide-react';
 import { TimerRunLogEntry, TimerList } from '../types';
 import { formatSeconds } from '../utilities/timeFormatters';
 import { useTheme } from '../hooks';
+import { aiService, ShowDebriefResult } from '../services/aiService';
 
 interface TimerHistoryLogViewProps {
   logs: TimerRunLogEntry[];
@@ -70,6 +73,9 @@ export const TimerHistoryLogView: React.FC<TimerHistoryLogViewProps> = ({
   const [selectedListFilter, setSelectedListFilter] = useState<string>('all');
   const [sortField, setSortField] = useState<LogSortField>('startTimestamp');
   const [sortOrder, setSortOrder] = useState<SortOrder>('desc');
+  const [debrief, setDebrief] = useState<ShowDebriefResult | null>(null);
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [debriefError, setDebriefError] = useState<string | null>(null);
 
   const handleSort = (field: LogSortField) => {
     if (sortField === field) {
@@ -124,6 +130,21 @@ export const TimerHistoryLogView: React.FC<TimerHistoryLogViewProps> = ({
 
     return result;
   }, [logs, selectedListFilter, searchQuery, sortField, sortOrder]);
+
+  const handleAnalyzeDebrief = async () => {
+    const sourceLogs = filteredLogs.length > 0 ? filteredLogs : logs;
+    if (sourceLogs.length === 0 || isAnalyzing) return;
+    setIsAnalyzing(true);
+    setDebriefError(null);
+    try {
+      const res = await aiService.analyzeShowDebrief(sourceLogs);
+      setDebrief(res);
+    } catch (err) {
+      setDebriefError(err instanceof Error ? err.message : 'Unable to generate timing debrief.');
+    } finally {
+      setIsAnalyzing(false);
+    }
+  };
 
   const headerBorder = isDark
     ? 'border-r border-white/[0.06] hover:bg-white/[0.05]'
@@ -187,17 +208,32 @@ export const TimerHistoryLogView: React.FC<TimerHistoryLogViewProps> = ({
         </div>
 
         {/* Right Info & Export/Clear Buttons */}
-        <div className="flex items-center gap-2.5">
-          <span className={`text-[11px] font-mono ${isDark ? 'text-neutral-400' : 'text-slate-500'}`}>
+        <div className="flex items-center gap-2">
+          <span className={`text-[11px] font-mono tabular-nums ${isDark ? 'text-neutral-400' : 'text-slate-500'}`}>
             {filteredLogs.length} {filteredLogs.length === 1 ? 'log entry' : 'log entries'}
           </span>
+
+          <button
+            type="button"
+            onClick={handleAnalyzeDebrief}
+            disabled={logs.length === 0 || isAnalyzing}
+            title="Analyze planned vs actual show timing across recorded runs"
+            className="glass-btn glass-btn-cyan-active flex items-center gap-1.5 px-3 py-1 text-xs font-medium cursor-pointer disabled:opacity-45 whitespace-nowrap shrink-0"
+          >
+            {isAnalyzing ? (
+              <Loader2 className="w-3 h-3 animate-spin" />
+            ) : (
+              <BarChart3 className="w-3 h-3" />
+            )}
+            <span>{isAnalyzing ? 'Analyzing...' : 'Timing Debrief'}</span>
+          </button>
 
           <button
             type="button"
             onClick={onExportCsv}
             disabled={logs.length === 0}
             title="Export Timer Run History to CSV"
-            className="glass-btn glass-btn-cyan glass-btn-subtle flex items-center gap-1.5 px-3 py-1 text-xs font-medium cursor-pointer"
+            className="glass-btn glass-btn-cyan glass-btn-subtle flex items-center gap-1.5 px-3 py-1 text-xs font-medium cursor-pointer whitespace-nowrap shrink-0"
           >
             <Download className="w-3 h-3" />
             <span>Export CSV</span>
@@ -208,13 +244,143 @@ export const TimerHistoryLogView: React.FC<TimerHistoryLogViewProps> = ({
             onClick={onClearLogs}
             disabled={logs.length === 0}
             title="Clear All Recorded Timer Logs"
-            className="glass-btn glass-btn-red glass-btn-subtle flex items-center gap-1.5 px-3 py-1 text-xs font-medium cursor-pointer"
+            className="glass-btn glass-btn-red glass-btn-subtle flex items-center gap-1.5 px-3 py-1 text-xs font-medium cursor-pointer whitespace-nowrap shrink-0"
           >
             <Trash2 className="w-3 h-3" />
             <span>Clear History</span>
           </button>
         </div>
       </div>
+
+      {debriefError && (
+        <div className="mx-3 mt-3 px-4 py-2 rounded-xl text-xs text-red-400 bg-red-950/30 border border-red-800/40 flex items-center justify-between">
+          <span>{debriefError}</span>
+          <button
+            type="button"
+            onClick={() => setDebriefError(null)}
+            className="cursor-pointer opacity-70 hover:opacity-100"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {debrief && (
+        <div
+          className={`mx-3 mt-3 rounded-2xl border p-4 space-y-3 text-xs ${
+            isDark
+              ? 'bg-[#161820] border-white/[0.08] text-neutral-200'
+              : 'bg-white border-slate-200 text-slate-800'
+          }`}
+        >
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <div className="flex items-center gap-2.5 flex-wrap">
+                <h4 className="text-sm font-semibold">{debrief.headline}</h4>
+                <span className={`text-xs font-mono tabular-nums ${isDark ? 'text-neutral-400' : 'text-slate-500'}`}>
+                  {debrief.runCount} runs · Planned {formatSeconds(debrief.totalPlannedSeconds, true)} · Actual{' '}
+                  {formatSeconds(debrief.totalActualSeconds, true)} · Variance{' '}
+                  <span
+                    className={
+                      debrief.netVarianceSeconds > 30
+                        ? 'text-amber-400 font-semibold'
+                        : debrief.netVarianceSeconds < -30
+                        ? 'text-emerald-400 font-semibold'
+                        : 'text-cyan-400 font-semibold'
+                    }
+                  >
+                    {debrief.netVarianceSeconds >= 0 ? '+' : '-'}
+                    {formatSeconds(Math.abs(debrief.netVarianceSeconds), false)}
+                  </span>
+                </span>
+              </div>
+              <p className={`mt-1 leading-relaxed ${isDark ? 'text-neutral-300' : 'text-slate-600'}`}>
+                {debrief.overview}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setDebrief(null)}
+              className="glass-btn glass-btn-subtle w-7 h-7 rounded-full flex items-center justify-center shrink-0 cursor-pointer"
+              title="Close Debrief"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
+            {debrief.highlights.length > 0 && (
+              <div className="space-y-1">
+                <div className={`text-[11px] font-semibold ${isDark ? 'text-neutral-400' : 'text-slate-500'}`}>
+                  Pacing Highlights
+                </div>
+                <ul className="space-y-1 list-disc pl-4">
+                  {debrief.highlights.map((h, i) => (
+                    <li key={i}>{h}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {debrief.recommendations.length > 0 && (
+              <div className="space-y-1">
+                <div className={`text-[11px] font-semibold ${isDark ? 'text-neutral-400' : 'text-slate-500'}`}>
+                  Next Show Recommendations
+                </div>
+                <ul className="space-y-1 list-disc pl-4">
+                  {debrief.recommendations.map((r, i) => (
+                    <li key={i}>{r}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+
+          {debrief.cueStats.length > 0 && (
+            <div className="pt-1 overflow-x-auto">
+              <table className="w-full text-left border-collapse text-[11px]">
+                <thead>
+                  <tr className={`border-b ${isDark ? 'border-white/[0.08] text-neutral-400' : 'border-slate-200 text-slate-500'}`}>
+                    <th className="py-1.5 pr-3">Cue</th>
+                    <th className="py-1.5 px-3">Planned</th>
+                    <th className="py-1.5 px-3">Actual</th>
+                    <th className="py-1.5 px-3">Variance</th>
+                    <th className="py-1.5 pl-3">Note</th>
+                  </tr>
+                </thead>
+                <tbody className={`divide-y ${isDark ? 'divide-white/[0.05]' : 'divide-slate-100'}`}>
+                  {debrief.cueStats.map((stat, i) => (
+                    <tr key={`${stat.timerName}-${i}`}>
+                      <td className="py-1.5 pr-3 font-medium">{stat.timerName}</td>
+                      <td className="py-1.5 px-3 font-mono tabular-nums">
+                        {formatSeconds(stat.plannedSeconds, true)}
+                      </td>
+                      <td className="py-1.5 px-3 font-mono tabular-nums">
+                        {formatSeconds(stat.actualSeconds, true)}
+                      </td>
+                      <td
+                        className={`py-1.5 px-3 font-mono tabular-nums font-semibold ${
+                          stat.varianceSeconds > 15
+                            ? 'text-amber-400'
+                            : stat.varianceSeconds < -15
+                            ? 'text-emerald-400'
+                            : ''
+                        }`}
+                      >
+                        {stat.varianceSeconds >= 0 ? '+' : '-'}
+                        {formatSeconds(Math.abs(stat.varianceSeconds), false)}
+                      </td>
+                      <td className={`py-1.5 pl-3 ${isDark ? 'text-neutral-400' : 'text-slate-500'}`}>
+                        {stat.note}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Main History Log Table */}
       <div className="flex-1 overflow-y-auto overflow-x-auto min-w-0">
@@ -364,15 +530,21 @@ export const TimerHistoryLogView: React.FC<TimerHistoryLogViewProps> = ({
                         </div>
                       ) : (
                         <span
-                          className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-bold tracking-wider uppercase ${
+                          className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-bold tracking-wider uppercase border ${
                             isRunning
-                              ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40'
-                              : 'bg-amber-500/20 text-amber-400 border border-amber-500/40'
+                              ? isDark
+                                ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/40'
+                                : 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                              : isDark
+                              ? 'bg-amber-500/20 text-amber-400 border-amber-500/40'
+                              : 'bg-amber-100 text-amber-800 border-amber-300'
                           }`}
                         >
                           <span
                             className={`w-1.5 h-1.5 rounded-full ${
-                              isRunning ? 'bg-emerald-400 animate-ping' : 'bg-amber-400'
+                              isRunning
+                                ? isDark ? 'bg-emerald-400 animate-ping' : 'bg-emerald-600 animate-ping'
+                                : isDark ? 'bg-amber-400' : 'bg-amber-600'
                             }`}
                           />
                           {isRunning ? 'In Progress' : 'Paused'}
@@ -405,13 +577,21 @@ export const TimerHistoryLogView: React.FC<TimerHistoryLogViewProps> = ({
                       }`}
                     >
                       {isRunning && (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-emerald-500/20 text-emerald-400 border border-emerald-500/40">
+                        <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider border ${
+                          isDark
+                            ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/40'
+                            : 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                        }`}>
                           <Play className="w-2.5 h-2.5 fill-current" />
                           Running
                         </span>
                       )}
                       {isPaused && (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-amber-500/20 text-amber-400 border border-amber-500/40">
+                        <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider border ${
+                          isDark
+                            ? 'bg-amber-500/20 text-amber-400 border-amber-500/40'
+                            : 'bg-amber-100 text-amber-800 border-amber-300'
+                        }`}>
                           <Pause className="w-2.5 h-2.5 fill-current" />
                           Paused
                         </span>

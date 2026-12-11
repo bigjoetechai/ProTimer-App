@@ -6,7 +6,16 @@
 
 import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
-import { ListOrdered, History, Keyboard, Check } from 'lucide-react';
+import {
+  ListOrdered,
+  History,
+  Keyboard,
+  Check,
+  ListPlus,
+  CalendarClock,
+  Mic,
+  AlertCircle,
+} from 'lucide-react';
 import { MainLayout } from '../layouts';
 import {
   TopMenuBar,
@@ -18,15 +27,16 @@ import {
   FloatingMultiPreviewWindow,
   FloatingPresenterWindow,
   TimerHistoryLogView,
-  KeyboardShortcutsModal,
   SaveListAsTemplateModal,
   RemoteShareModal,
+  AiAssistantModal,
+  AiAssistantTab,
 } from '../components';
 import { TimerTable, TimerEditorModal } from '../timers';
 import { MessageEditorModal } from '../messages';
-import { SettingsModal } from '../settings';
+import { SettingsModal, SidePanelSection } from '../settings';
 import { FullscreenDisplay, MultiFullscreenDisplay } from '../displays';
-import { useTimerManager, useDisplaySync, useGlobalShortcuts, useMonitorDetection, useWindowManager, useTheme } from '../hooks';
+import { useTimerManager, useDisplaySync, useGlobalShortcuts, useMonitorDetection, useTheme } from '../hooks';
 import { formatSeconds } from '../utilities/timeFormatters';
 import { TimerItem, DisplayTarget, AppPreferences, formatListNdiSourceName } from '../types';
 import { storageService } from '../services/storageService';
@@ -37,10 +47,10 @@ import { shortcutsManager, formatShortcutTokens, ShortcutBinding } from '../serv
 import { ListTemplate, TemplateLoadMode } from '../services/listTemplatesService';
 import {
   cloudLiveService,
-  getSavedActiveRoomId,
   LiveBroadcastInput,
   LiveRoomDoc,
 } from '../services/cloudLiveService';
+import { aiService, VoiceCommandResult } from '../services/aiService';
 
 export const MainConsolePage: React.FC = () => {
   const {
@@ -107,6 +117,8 @@ export const MainConsolePage: React.FC = () => {
     deleteRunLog,
     clearRunLogs,
     exportRunLogsCsv,
+    importGeneratedRundown,
+    applyScheduleAdjustments,
   } = useTimerManager();
 
   const {
@@ -127,7 +139,7 @@ export const MainConsolePage: React.FC = () => {
   const [editingTimer, setEditingTimer] = useState<TimerItem | null>(null);
   const [isMessageModalOpen, setIsMessageModalOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
-  const [isShortcutsModalOpen, setIsShortcutsModalOpen] = useState(false);
+  const [settingsInitialSection, setSettingsInitialSection] = useState<SidePanelSection>('style');
   const [isListManagerOpen, setIsListManagerOpen] = useState(false);
   const [saveTemplateListId, setSaveTemplateListId] = useState<string | null>(null);
   const [templateNotice, setTemplateNotice] = useState<{ id: number; message: string } | null>(null);
@@ -146,6 +158,20 @@ export const MainConsolePage: React.FC = () => {
   const [isPreviewPopoutOpen, setIsPreviewPopoutOpen] = useState(false);
   const [isMultiPreviewPopoutOpen, setIsMultiPreviewPopoutOpen] = useState(false);
   const [isPresenterPopoutOpen, setIsPresenterPopoutOpen] = useState(false);
+  const [isAiAssistantOpen, setIsAiAssistantOpen] = useState(false);
+  const [aiAssistantTab, setAiAssistantTab] = useState<AiAssistantTab>('rundown');
+  const [voiceState, setVoiceState] = useState<'idle' | 'recording' | 'processing'>('idle');
+  const [voiceFeedback, setVoiceFeedback] = useState<{
+    id: number;
+    transcript?: string;
+    message: string;
+    isError?: boolean;
+  } | null>(null);
+  const voiceFeedbackTimerRef = useRef<number | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const voiceChunksRef = useRef<BlobPart[]>([]);
+  const voiceAutoStopRef = useRef<number | null>(null);
   const [ndiStreamStatus, setNdiStreamStatus] = useState<NdiStreamStatus>(() =>
     ndiStreamService.getStatus()
   );
@@ -183,7 +209,7 @@ export const MainConsolePage: React.FC = () => {
   }, []);
 
   // UI preferences & Theme
-  const { theme, isDark, toggleTheme, setTheme } = useTheme();
+  const { theme, isDark, setTheme } = useTheme();
   const [preferences, setPreferences] = useState<AppPreferences>(() => {
     const p = storageService.getPreferences();
     return { ...p, theme };
@@ -202,7 +228,6 @@ export const MainConsolePage: React.FC = () => {
     closeMultiFullscreen,
     toggleMultiFullscreen,
   } = useMonitorDetection(snapshot.activeListId);
-  const { toggleAppFullscreen } = useWindowManager();
 
   // Active list name
   const currentList = useMemo(() => {
@@ -238,46 +263,17 @@ export const MainConsolePage: React.FC = () => {
   const cloudBroadcastInputRef = useRef<LiveBroadcastInput>(cloudBroadcastInput);
   cloudBroadcastInputRef.current = cloudBroadcastInput;
 
-  // Auto-reattach previously active Global Live Room on auth restoration
-  useEffect(() => {
-    let cancelled = false;
-    const unsub = cloudLiveService.subscribeAuth(async (user) => {
-      if (!user || !user.emailVerified) {
-        if (!cancelled) setActiveCloudRoom(null);
-        return;
-      }
-      const savedId = getSavedActiveRoomId();
-      if (!savedId) return;
-      try {
-        const myRooms = await cloudLiveService.listMyRooms();
-        if (cancelled) return;
-        const found = myRooms.find((r) => r.roomId === savedId);
-        if (found) {
-          await cloudLiveService.attachExistingRoom(found.roomId);
-          if (!cancelled) {
-            setActiveCloudRoom(found);
-          }
-        }
-      } catch {
-        // Non-fatal: operator can reopen Global Live Link modal to reconnect
-      }
-    });
-    return () => {
-      cancelled = true;
-      unsub();
-    };
-  }, []);
-
-  // Push real-time state & cue updates whenever active cloud room is live
+  // Push real-time state & cue updates whenever active Cloud Run room is live
   useEffect(() => {
     if (!activeCloudRoom || !activeCloudRoom.isLive) return;
     void cloudLiveService.syncLiveState(activeCloudRoom.roomId, cloudBroadcastInput, {
       isLive: activeCloudRoom.isLive,
       showSchedule: activeCloudRoom.showSchedule,
+      title: activeCloudRoom.title,
     });
   }, [activeCloudRoom, cloudBroadcastInput]);
 
-  // Gentle 30-second drift-correction heartbeat while timer is actively running
+  // Gentle 25-second drift-correction & keep-warm heartbeat while timer is actively running
   useEffect(() => {
     if (!activeCloudRoom || !activeCloudRoom.isLive) return;
     const isRunning = snapshot.status === 'running' || snapshot.status === 'overtime';
@@ -286,8 +282,9 @@ export const MainConsolePage: React.FC = () => {
       void cloudLiveService.syncLiveState(activeCloudRoom.roomId, cloudBroadcastInputRef.current, {
         isLive: activeCloudRoom.isLive,
         showSchedule: activeCloudRoom.showSchedule,
+        title: activeCloudRoom.title,
       });
-    }, 30000);
+    }, 25000);
     return () => window.clearInterval(timer);
   }, [activeCloudRoom, snapshot.status]);
 
@@ -474,13 +471,265 @@ export const MainConsolePage: React.FC = () => {
     [loadTemplate, showTemplateNotice]
   );
 
+  const showVoiceFeedback = useCallback(
+    (payload: { transcript?: string; message: string; isError?: boolean }) => {
+      if (voiceFeedbackTimerRef.current !== null) {
+        window.clearTimeout(voiceFeedbackTimerRef.current);
+      }
+      setVoiceFeedback({ id: Date.now(), ...payload });
+      voiceFeedbackTimerRef.current = window.setTimeout(() => {
+        setVoiceFeedback(null);
+        voiceFeedbackTimerRef.current = null;
+      }, 4200);
+    },
+    []
+  );
+
+  const stopVoiceMediaTracks = useCallback(() => {
+    if (voiceAutoStopRef.current !== null) {
+      window.clearTimeout(voiceAutoStopRef.current);
+      voiceAutoStopRef.current = null;
+    }
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((t) => t.stop());
+      mediaStreamRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      stopVoiceMediaTracks();
+      if (voiceFeedbackTimerRef.current !== null) {
+        window.clearTimeout(voiceFeedbackTimerRef.current);
+      }
+    };
+  }, [stopVoiceMediaTracks]);
+
+  const executeVoiceCommandResult = useCallback(
+    (res: VoiceCommandResult) => {
+      const transcript = res.transcript?.trim() || '';
+      switch (res.action) {
+        case 'START':
+          start();
+          showVoiceFeedback({ transcript, message: res.confirmation || 'Started timer' });
+          break;
+        case 'PAUSE':
+          pause();
+          showVoiceFeedback({ transcript, message: res.confirmation || 'Paused timer' });
+          break;
+        case 'STOP':
+          stop();
+          showVoiceFeedback({ transcript, message: res.confirmation || 'Stopped timer' });
+          break;
+        case 'RESTART':
+          restart();
+          showVoiceFeedback({ transcript, message: res.confirmation || 'Restarted cue' });
+          break;
+        case 'NEXT_CUE':
+          skipEvent();
+          showVoiceFeedback({ transcript, message: res.confirmation || 'Moved to next cue' });
+          break;
+        case 'PREV_CUE':
+          moveToPrevEvent();
+          showVoiceFeedback({ transcript, message: res.confirmation || 'Moved to previous cue' });
+          break;
+        case 'ADJUST_TIME':
+          if (res.deltaSeconds && res.deltaSeconds !== 0) {
+            adjustDuration(res.deltaSeconds);
+          }
+          showVoiceFeedback({ transcript, message: res.confirmation || 'Adjusted cue time' });
+          break;
+        case 'SET_MESSAGE':
+          if (res.messageText?.trim()) {
+            setMessage({
+              text: res.messageText.trim(),
+              urgent: Boolean(res.urgent),
+              flash: Boolean(res.urgent),
+              visible: true,
+            });
+          }
+          showVoiceFeedback({ transcript, message: res.confirmation || 'Displayed stage message' });
+          break;
+        case 'CLEAR_MESSAGE':
+          clearMessage();
+          showVoiceFeedback({ transcript, message: res.confirmation || 'Cleared stage message' });
+          break;
+        case 'TOGGLE_BLACKOUT':
+          toggleBlackout();
+          showVoiceFeedback({ transcript, message: res.confirmation || 'Toggled blackout' });
+          break;
+        case 'TOGGLE_CLOCK':
+          toggleClock();
+          showVoiceFeedback({ transcript, message: res.confirmation || 'Toggled clock display' });
+          break;
+        default:
+          showVoiceFeedback({
+            transcript,
+            message: res.confirmation || 'Could not match a timer action',
+            isError: true,
+          });
+          break;
+      }
+    },
+    [
+      start,
+      pause,
+      stop,
+      restart,
+      skipEvent,
+      moveToPrevEvent,
+      adjustDuration,
+      setMessage,
+      clearMessage,
+      toggleBlackout,
+      toggleClock,
+      showVoiceFeedback,
+    ]
+  );
+
+  const handleToggleVoiceCommand = useCallback(async () => {
+    if (voiceState === 'processing') return;
+
+    if (voiceState === 'recording') {
+      try {
+        if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+          mediaRecorderRef.current.stop();
+        }
+      } catch {
+        stopVoiceMediaTracks();
+        setVoiceState('idle');
+      }
+      return;
+    }
+
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices?.getUserMedia ||
+      typeof MediaRecorder === 'undefined'
+    ) {
+      showVoiceFeedback({
+        message: 'Microphone recording is not supported in this browser.',
+        isError: true,
+      });
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+      voiceChunksRef.current = [];
+
+      const candidateTypes = [
+        'audio/webm;codecs=opus',
+        'audio/webm',
+        'audio/mp4',
+        'audio/ogg;codecs=opus',
+      ];
+      const supportedMime =
+        candidateTypes.find((type) => {
+          try {
+            return MediaRecorder.isTypeSupported(type);
+          } catch {
+            return false;
+          }
+        }) || '';
+
+      const recorder = supportedMime
+        ? new MediaRecorder(stream, { mimeType: supportedMime })
+        : new MediaRecorder(stream);
+
+      mediaRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          voiceChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = () => {
+        stopVoiceMediaTracks();
+        const blobMime = recorder.mimeType || supportedMime || 'audio/webm';
+        const blob = new Blob(voiceChunksRef.current, { type: blobMime });
+        voiceChunksRef.current = [];
+        mediaRecorderRef.current = null;
+
+        if (blob.size < 256) {
+          setVoiceState('idle');
+          showVoiceFeedback({
+            message: 'No audio captured. Hold or speak clearly before stopping.',
+            isError: true,
+          });
+          return;
+        }
+
+        setVoiceState('processing');
+        const reader = new FileReader();
+        reader.onloadend = async () => {
+          try {
+            const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+            const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+            const res = await aiService.parseVoiceCommand({
+              audioBase64: base64,
+              mimeType: blobMime.split(';')[0] || 'audio/webm',
+              activeTimerName: activeTimer?.name,
+              cuedTimerName: cuedTimer?.name,
+              timerStatus: snapshot.status,
+            });
+            executeVoiceCommandResult(res);
+          } catch (err) {
+            showVoiceFeedback({
+              message: err instanceof Error ? err.message : 'Voice command failed',
+              isError: true,
+            });
+          } finally {
+            setVoiceState('idle');
+          }
+        };
+        reader.onerror = () => {
+          setVoiceState('idle');
+          showVoiceFeedback({
+            message: 'Could not read recorded audio.',
+            isError: true,
+          });
+        };
+        reader.readAsDataURL(blob);
+      };
+
+      recorder.start();
+      setVoiceState('recording');
+      voiceAutoStopRef.current = window.setTimeout(() => {
+        if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
+          mediaRecorderRef.current.stop();
+        }
+      }, 12000);
+    } catch (err) {
+      stopVoiceMediaTracks();
+      setVoiceState('idle');
+      showVoiceFeedback({
+        message:
+          err instanceof Error
+            ? `Microphone access failed: ${err.message}`
+            : 'Microphone permission denied.',
+        isError: true,
+      });
+    }
+  }, [
+    voiceState,
+    stopVoiceMediaTracks,
+    showVoiceFeedback,
+    activeTimer?.name,
+    cuedTimer?.name,
+    snapshot.status,
+    executeVoiceCommandResult,
+  ]);
+
   const isAnyModalOpen =
     isEditorOpen ||
     isMessageModalOpen ||
     isSettingsOpen ||
     isListManagerOpen ||
     isLanModalOpen ||
-    isShortcutsModalOpen ||
+    isAiAssistantOpen ||
     Boolean(saveTemplateListId);
 
   // Global Keyboard Shortcuts Manager
@@ -524,18 +773,13 @@ export const MainConsolePage: React.FC = () => {
       'display.blackout': () => toggleBlackout(),
       'display.message': () => setIsMessageModalOpen(true),
       'display.listManager': () => setIsListManagerOpen(true),
-      'display.fullscreen': () => {
-        void toggleAppFullscreen();
-      },
       'app.undo': () => undo(),
       'app.redo': () => redo(),
-      'app.shortcuts': () => setIsShortcutsModalOpen((prev) => !prev),
     },
     {
       enabled: preferences.hotkeysEnabled,
       isModalOpen: isAnyModalOpen,
       onTriggered: (binding) => {
-        if (binding.id === 'app.shortcuts') return;
         let detail: string | undefined;
         if (binding.id === 'tabs.next' || binding.id === 'tabs.prev') {
           const delta = binding.id === 'tabs.next' ? 1 : -1;
@@ -726,9 +970,14 @@ export const MainConsolePage: React.FC = () => {
       <TopMenuBar
         currentListName={currentList.name}
         isDark={isDark}
-        onToggleTheme={toggleTheme}
-        onOpenSettings={() => setIsSettingsOpen(true)}
-        onOpenShortcuts={() => setIsShortcutsModalOpen(true)}
+        onOpenSettings={() => {
+          setSettingsInitialSection('style');
+          setIsSettingsOpen(true);
+        }}
+        onOpenFeedback={() => {
+          setSettingsInitialSection('feedback');
+          setIsSettingsOpen(true);
+        }}
         onOpenLanModal={() => setIsLanModalOpen(true)}
         isGlobalLiveActive={Boolean(activeCloudRoom?.isLive)}
         onOpenGlobalLive={() => setIsRemoteShareOpen(true)}
@@ -796,6 +1045,8 @@ export const MainConsolePage: React.FC = () => {
         onToggleClock={() => toggleClock()}
         onEditMessage={() => setIsMessageModalOpen(true)}
         onToggleMessageShow={() => toggleMessageVisibility()}
+        voiceState={voiceState}
+        onToggleVoiceCommand={handleToggleVoiceCommand}
       />
 
       {/* 3. MAIN CONSOLE VIEW TABS (Cue List | History) */}
@@ -840,12 +1091,18 @@ export const MainConsolePage: React.FC = () => {
               style={{ backgroundColor: currentList.color }}
             />
           ) : (
-            <ListOrdered className="w-3.5 h-3.5 text-cyan-400" />
+            <ListOrdered className={`w-3.5 h-3.5 ${
+              activeConsoleTab === 'cues'
+                ? 'text-white'
+                : isDark ? 'text-cyan-400' : 'text-cyan-700'
+            }`} />
           )}
           <span>{currentList.name}</span>
           <span
             className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
-              isDark ? 'bg-black/35 text-neutral-200' : 'bg-white/60 text-slate-700'
+              activeConsoleTab === 'cues' && !currentList.color
+                ? 'bg-white/20 text-white'
+                : isDark ? 'bg-black/35 text-neutral-200' : 'bg-white/75 text-slate-800'
             }`}
           >
             {timers.length}
@@ -859,14 +1116,18 @@ export const MainConsolePage: React.FC = () => {
             activeConsoleTab === 'history' ? 'glass-btn-cyan-active' : ''
           }`}
         >
-          <History className="w-3.5 h-3.5 text-cyan-400" />
+          <History className={`w-3.5 h-3.5 ${
+            activeConsoleTab === 'history'
+              ? 'text-white'
+              : isDark ? 'text-cyan-400' : 'text-cyan-700'
+          }`} />
           <span>History</span>
           <span
             className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
               activeConsoleTab === 'history'
                 ? isDark
                   ? 'bg-cyan-400/20 text-cyan-200 border border-cyan-400/35'
-                  : 'bg-white/30 text-white border border-white/40'
+                  : 'bg-white/25 text-white border border-white/40'
                 : isDark
                 ? 'bg-black/35 text-neutral-300'
                 : 'bg-slate-200 text-slate-700'
@@ -875,6 +1136,40 @@ export const MainConsolePage: React.FC = () => {
             {runLogs.length}
           </span>
         </button>
+
+        <div className="ml-auto flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              setAiAssistantTab('rundown');
+              setIsAiAssistantOpen(true);
+            }}
+            className={`glass-btn glass-btn-subtle px-3 py-1 rounded-full text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+              isDark
+                ? 'text-cyan-300 border-cyan-500/25 hover:bg-cyan-500/15'
+                : 'text-cyan-800 border-cyan-400/50 hover:bg-cyan-50'
+            }`}
+          >
+            <ListPlus className="w-3.5 h-3.5 shrink-0" />
+            <span>Run-of-Show Generator</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setAiAssistantTab('recovery');
+              setIsAiAssistantOpen(true);
+            }}
+            className={`glass-btn glass-btn-subtle px-3 py-1 rounded-full text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+              isDark
+                ? 'text-amber-300 border-amber-500/25 hover:bg-amber-500/15'
+                : 'text-amber-800 border-amber-400/50 hover:bg-amber-50'
+            }`}
+          >
+            <CalendarClock className="w-3.5 h-3.5 shrink-0" />
+            <span>Schedule Recovery</span>
+          </button>
+        </div>
       </div>
 
       {/* 4. ACTIVE WORKSPACE: TIMER LIST TABLE OR HISTORY LOG VIEW */}
@@ -905,6 +1200,7 @@ export const MainConsolePage: React.FC = () => {
           onDuplicate={(id) => duplicateTimer(id)}
           onDelete={(id) => deleteTimer(id)}
           onRename={(id, newName) => renameTimer(id, newName)}
+          onEditDuration={(id, newDurationSeconds) => setTimerDuration(id, newDurationSeconds)}
           onChangeType={(id, type) => updateTimer(id, { type })}
           onChangeEndAction={(id, endAction) => updateTimer(id, { endAction })}
           onChangeTimerColor={(id, colorTag) => setTimerColor(id, colorTag)}
@@ -1224,6 +1520,7 @@ export const MainConsolePage: React.FC = () => {
         preferences={preferences}
         lists={lists}
         activeListId={snapshot.activeListId}
+        initialSection={settingsInitialSection}
         onClose={() => setIsSettingsOpen(false)}
         onSave={(newPrefs) => {
           setPreferences(newPrefs);
@@ -1232,17 +1529,6 @@ export const MainConsolePage: React.FC = () => {
             setTheme(newPrefs.theme);
           }
           storageService.savePreferences(newPrefs);
-          displaySyncService.notifyPreferencesUpdated();
-        }}
-      />
-
-      <KeyboardShortcutsModal
-        isOpen={isShortcutsModalOpen}
-        onClose={() => setIsShortcutsModalOpen(false)}
-        onGlobalToggleSync={(enabled) => {
-          const updated = { ...preferences, hotkeysEnabled: enabled };
-          setPreferences(updated);
-          storageService.savePreferences(updated);
           displaySyncService.notifyPreferencesUpdated();
         }}
       />
@@ -1261,6 +1547,36 @@ export const MainConsolePage: React.FC = () => {
         activeRoom={activeCloudRoom}
         onActiveRoomChange={setActiveCloudRoom}
         broadcastInput={cloudBroadcastInput}
+      />
+
+      <AiAssistantModal
+        isOpen={isAiAssistantOpen}
+        initialTab={aiAssistantTab}
+        activeList={currentList}
+        timers={timers}
+        activeTimerId={snapshot.activeTimerId}
+        cuedTimerId={snapshot.cuedTimerId}
+        onClose={() => setIsAiAssistantOpen(false)}
+        onImportRundown={(cues, options) => {
+          const res = importGeneratedRundown(cues, options);
+          setActiveConsoleTab('cues');
+          const verb =
+            options.mode === 'new_tab'
+              ? `Created "${res.listName}" with ${res.cueCount} cue${res.cueCount === 1 ? '' : 's'}`
+              : options.mode === 'replace'
+              ? `Replaced "${res.listName}" with ${res.cueCount} cue${res.cueCount === 1 ? '' : 's'}`
+              : `Appended ${res.cueCount} cue${res.cueCount === 1 ? '' : 's'} to "${res.listName}"`;
+          showTemplateNotice(verb);
+        }}
+        onApplyRecovery={(adjustments) => {
+          const updatedCount = applyScheduleAdjustments(adjustments);
+          if (updatedCount > 0) {
+            setActiveConsoleTab('cues');
+            showTemplateNotice(
+              `Adjusted ${updatedCount} cue${updatedCount === 1 ? '' : 's'} to hit hard-stop`
+            );
+          }
+        }}
       />
 
       {/* TRANSIENT KEYBOARD SHORTCUT FEEDBACK TOAST */}
@@ -1304,6 +1620,39 @@ export const MainConsolePage: React.FC = () => {
             <div className="glass-card rounded-full px-4 py-2 flex items-center gap-2 text-xs text-slate-900 dark:text-slate-100">
               <Check className="w-3.5 h-3.5 text-emerald-500 dark:text-emerald-400 shrink-0" />
               <span className="font-semibold whitespace-nowrap">{templateNotice.message}</span>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* TRANSIENT VOICE COMMAND FEEDBACK TOAST */}
+      {voiceFeedback &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            key={voiceFeedback.id}
+            className="fixed bottom-16 left-4 z-[9220] pointer-events-none select-none animate-in fade-in slide-in-from-bottom-2 duration-150 max-w-md"
+          >
+            <div
+              className={`glass-card rounded-2xl px-3.5 py-2 flex items-center gap-2.5 text-xs ${
+                voiceFeedback.isError
+                  ? 'border border-red-500/40 text-red-700 dark:text-red-300'
+                  : 'border border-cyan-500/35 text-slate-900 dark:text-slate-100'
+              }`}
+            >
+              {voiceFeedback.isError ? (
+                <AlertCircle className="w-4 h-4 text-red-500 shrink-0" />
+              ) : (
+                <Mic className="w-4 h-4 text-cyan-500 dark:text-cyan-400 shrink-0" />
+              )}
+              <div className="min-w-0">
+                {voiceFeedback.transcript && (
+                  <div className="text-[11px] opacity-75 truncate">
+                    &ldquo;{voiceFeedback.transcript}&rdquo;
+                  </div>
+                )}
+                <div className="font-semibold truncate">{voiceFeedback.message}</div>
+              </div>
             </div>
           </div>,
           document.body

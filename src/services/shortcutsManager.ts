@@ -25,10 +25,8 @@ export type ShortcutActionId =
   | 'display.blackout'
   | 'display.message'
   | 'display.listManager'
-  | 'display.fullscreen'
   | 'app.undo'
-  | 'app.redo'
-  | 'app.shortcuts';
+  | 'app.redo';
 
 export interface ShortcutDefinition {
   id: ShortcutActionId;
@@ -247,13 +245,6 @@ export const DEFAULT_SHORTCUTS: ShortcutDefinition[] = [
     defaultCombo: 'L',
   },
   {
-    id: 'display.fullscreen',
-    label: 'App Fullscreen',
-    description: 'Toggle application full-screen mode.',
-    category: 'display',
-    defaultCombo: 'F11',
-  },
-  {
     id: 'app.undo',
     label: 'Undo',
     description: 'Undo the last cue list change.',
@@ -266,14 +257,6 @@ export const DEFAULT_SHORTCUTS: ShortcutDefinition[] = [
     description: 'Redo the previously undone cue list change.',
     category: 'display',
     defaultCombo: 'Ctrl+Y',
-  },
-  {
-    id: 'app.shortcuts',
-    label: 'Keyboard Shortcuts Manager',
-    description: 'Open or close the keyboard shortcuts manager.',
-    category: 'display',
-    defaultCombo: 'Ctrl+K',
-    allowInModals: true,
   },
 ];
 

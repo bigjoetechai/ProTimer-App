@@ -4,6 +4,7 @@
  * for mobile phones, tablets, and remote AV computers on the local network.
  */
 
+import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
@@ -358,6 +359,55 @@ function pushFrameToNdiClients(dataUrl: string, targetListId: string | null = nu
 
 const MAX_DEFAULT_BODY_BYTES = 256 * 1024; // 256 KB default for commands/PIN
 const MAX_MEDIA_BODY_BYTES = 25 * 1024 * 1024; // 25 MB for master state & NDI frames
+const MAX_BG_MEDIA_UPLOAD_BYTES = 500 * 1024 * 1024; // 500 MB for background videos/images
+
+const BG_MEDIA_MIME_BY_EXT: Record<string, string> = {
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.m4v': 'video/x-m4v',
+  '.ogv': 'video/ogg',
+  '.ogg': 'video/ogg',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.svg': 'image/svg+xml',
+};
+
+const BG_EXT_BY_MIME: Record<string, string> = {
+  'video/mp4': '.mp4',
+  'video/webm': '.webm',
+  'video/quicktime': '.mov',
+  'video/x-m4v': '.m4v',
+  'video/ogg': '.ogv',
+  'application/ogg': '.ogv',
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+  'image/svg+xml': '.svg',
+};
+
+function getLanMediaDir(): string {
+  const explicit = process.env.PROTIMER_MEDIA_DIR;
+  if (explicit && explicit.trim()) {
+    return explicit.trim();
+  }
+  return path.join(os.tmpdir(), 'protimer-media');
+}
+
+function resolveMediaExtAndMime(fileName: string, mimeType: string): { ext: string; mime: string; isVideo: boolean } {
+  const cleanMime = String(mimeType || '').split(';')[0].trim().toLowerCase();
+  const rawExt = path.extname(fileName || '').toLowerCase();
+  const validExt = BG_MEDIA_MIME_BY_EXT[rawExt] ? rawExt : BG_EXT_BY_MIME[cleanMime] || '.mp4';
+  const resolvedMime = BG_MEDIA_MIME_BY_EXT[validExt] || cleanMime || 'application/octet-stream';
+  const isVideo =
+    resolvedMime.startsWith('video/') ||
+    ['.mp4', '.webm', '.mov', '.m4v', '.ogv', '.ogg'].includes(validExt);
+  return { ext: validExt, mime: resolvedMime, isVideo };
+}
 const MAX_PENDING_COMMANDS = 100;
 const PIN_RATE_LIMIT_WINDOW_MS = 60 * 1000;
 const PIN_RATE_LIMIT_MAX_FAILURES = 10;
@@ -1428,6 +1478,223 @@ export async function handleLanApi(req: IncomingMessage, res: ServerResponse): P
       });
     }
     return true;
+  }
+
+  // 15. POST /api/lan/media (Upload background video or image as raw stream)
+  if (pathname === '/api/lan/media' && method === 'POST') {
+    const queryStr = url.includes('?') ? url.split('?')[1] : '';
+    const params = new URLSearchParams(queryStr);
+    const rawFileName =
+      params.get('fileName') ||
+      (typeof req.headers['x-file-name'] === 'string'
+        ? decodeURIComponent(req.headers['x-file-name'])
+        : 'background.mp4');
+    const rawListId =
+      params.get('listId') ||
+      (typeof req.headers['x-list-id'] === 'string' ? req.headers['x-list-id'] : 'list');
+    const contentType =
+      typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : '';
+
+    const { ext, mime, isVideo } = resolveMediaExtAndMime(rawFileName, contentType);
+    const safeList = rawListId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24) || 'list';
+    const storedName = `bg_${safeList}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`;
+    const mediaDir = getLanMediaDir();
+
+    try {
+      await fs.promises.mkdir(mediaDir, { recursive: true });
+    } catch (err: any) {
+      sendJson(500, { success: false, error: err?.message || 'Failed to prepare media directory' });
+      return true;
+    }
+
+    const destPath = path.join(mediaDir, storedName);
+
+    await new Promise<void>((resolve) => {
+      let receivedBytes = 0;
+      let finished = false;
+      const writeStream = fs.createWriteStream(destPath);
+
+      const cleanupFailed = async () => {
+        try {
+          writeStream.destroy();
+        } catch {
+          // ignore
+        }
+        try {
+          await fs.promises.unlink(destPath);
+        } catch {
+          // ignore
+        }
+      };
+
+      req.on('data', (chunk: Buffer | string) => {
+        if (finished) return;
+        const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+        receivedBytes += buf.length;
+        if (receivedBytes > MAX_BG_MEDIA_UPLOAD_BYTES) {
+          finished = true;
+          void cleanupFailed().finally(() => {
+            sendJson(413, { success: false, error: 'Media file exceeds 500 MB limit' });
+            try {
+              req.destroy();
+            } catch {
+              // ignore
+            }
+            resolve();
+          });
+          return;
+        }
+        if (!writeStream.write(buf)) {
+          req.pause();
+          writeStream.once('drain', () => {
+            if (!finished) req.resume();
+          });
+        }
+      });
+
+      req.on('end', () => {
+        if (finished) return;
+        finished = true;
+        writeStream.end(() => {
+          sendJson(200, {
+            success: true,
+            url: `/api/lan/media/${storedName}`,
+            fileName: path.basename(rawFileName || storedName),
+            mediaType: isVideo ? 'video' : 'image',
+            mimeType: mime,
+            size: receivedBytes,
+          });
+          resolve();
+        });
+      });
+
+      req.on('error', () => {
+        if (finished) return;
+        finished = true;
+        void cleanupFailed().finally(() => {
+          sendJson(500, { success: false, error: 'Media upload stream error' });
+          resolve();
+        });
+      });
+
+      writeStream.on('error', () => {
+        if (finished) return;
+        finished = true;
+        void cleanupFailed().finally(() => {
+          sendJson(500, { success: false, error: 'Failed writing media file' });
+          resolve();
+        });
+      });
+    });
+    return true;
+  }
+
+  // 16. GET / HEAD / DELETE /api/lan/media/:fileName (Stream video/image with HTTP Range 206 support)
+  if (pathname.startsWith('/api/lan/media/')) {
+    const requestedFile = decodeURIComponent(pathname.slice('/api/lan/media/'.length));
+    if (!requestedFile || !/^[a-zA-Z0-9._-]+$/.test(requestedFile) || requestedFile.includes('..')) {
+      sendJson(400, { error: 'Invalid media filename' });
+      return true;
+    }
+
+    const mediaDir = path.resolve(getLanMediaDir());
+    const filePath = path.resolve(mediaDir, requestedFile);
+    if (!filePath.startsWith(mediaDir + path.sep)) {
+      sendJson(403, { error: 'Forbidden' });
+      return true;
+    }
+
+    if (method === 'DELETE') {
+      try {
+        await fs.promises.unlink(filePath);
+      } catch {
+        // Ignore if already removed
+      }
+      sendJson(200, { success: true });
+      return true;
+    }
+
+    if (method === 'GET' || method === 'HEAD') {
+      let stat: fs.Stats;
+      try {
+        stat = await fs.promises.stat(filePath);
+        if (!stat.isFile()) {
+          sendJson(404, { error: 'Media file not found' });
+          return true;
+        }
+      } catch {
+        sendJson(404, { error: 'Media file not found' });
+        return true;
+      }
+
+      const ext = path.extname(filePath).toLowerCase();
+      const contentType = BG_MEDIA_MIME_BY_EXT[ext] || 'application/octet-stream';
+      const total = stat.size;
+      const rangeHeader = req.headers.range;
+
+      if (rangeHeader && total > 0) {
+        const match = /^bytes=(\d*)-(\d*)$/.exec(String(rangeHeader).trim());
+        if (!match) {
+          res.writeHead(416, {
+            'Content-Range': `bytes */${total}`,
+            'Access-Control-Allow-Origin': '*',
+          });
+          res.end();
+          return true;
+        }
+        const start = match[1] ? parseInt(match[1], 10) : 0;
+        const end = match[2] ? Math.min(parseInt(match[2], 10), total - 1) : total - 1;
+        if (Number.isNaN(start) || Number.isNaN(end) || start > end || start >= total) {
+          res.writeHead(416, {
+            'Content-Range': `bytes */${total}`,
+            'Access-Control-Allow-Origin': '*',
+          });
+          res.end();
+          return true;
+        }
+        const chunkSize = end - start + 1;
+        res.writeHead(206, {
+          'Content-Range': `bytes ${start}-${end}/${total}`,
+          'Accept-Ranges': 'bytes',
+          'Content-Length': chunkSize,
+          'Content-Type': contentType,
+          'Cache-Control': 'public, max-age=31536000, immutable',
+          'Access-Control-Allow-Origin': '*',
+          'Access-Control-Expose-Headers': 'Accept-Ranges, Content-Range, Content-Length',
+        });
+        if (method === 'HEAD') {
+          res.end();
+          return true;
+        }
+        const stream = fs.createReadStream(filePath, { start, end });
+        stream.on('error', () => {
+          if (!res.writableEnded) res.end();
+        });
+        req.on('close', () => stream.destroy());
+        stream.pipe(res);
+        return true;
+      }
+
+      res.writeHead(200, {
+        'Accept-Ranges': 'bytes',
+        'Content-Length': total,
+        'Content-Type': contentType,
+        'Cache-Control': 'public, max-age=31536000, immutable',
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Expose-Headers': 'Accept-Ranges, Content-Range, Content-Length',
+      });
+      if (method === 'HEAD') {
+        res.end();
+        return true;
+      }
+      const stream = fs.createReadStream(filePath);
+      stream.on('error', () => {
+        if (!res.writableEnded) res.end();
+      });
+      req.on('close', () => stream.destroy());
+      stream.pipe(res);
+      return true;
+    }
   }
 
   return false;

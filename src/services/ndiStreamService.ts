@@ -15,6 +15,7 @@ import {
   DisplaySyncPayload,
   ListActiveCueSummary,
   formatListNdiSourceName,
+  isVideoMediaUrl,
   resolveBackgroundImageForList,
   resolveLogoImageForList,
 } from '../types';
@@ -29,6 +30,7 @@ import {
   getTargetExtras,
   resolveDisplayDigitColor,
   resolveFontFamily,
+  resolveMediaPlaybackUrlSync,
 } from '../utilities/displayStyleHelper';
 import { formatClock, formatDate, formatSeconds } from '../utilities/timeFormatters';
 
@@ -94,6 +96,7 @@ class NdiStreamService {
   private statusPollTimer: ReturnType<typeof setInterval> | null = null;
   private latestPayload: DisplaySyncPayload | null = null;
   private cachedImages: Map<string, HTMLImageElement> = new Map();
+  private cachedVideos: Map<string, HTMLVideoElement> = new Map();
   private isSendingFrame = false;
   private activeFrameAbortController: AbortController | null = null;
   private receiversCount = 0;
@@ -143,6 +146,7 @@ class NdiStreamService {
           }
           this.activeFrameAbortController = null;
         }
+        this.clearCachedVideos();
       });
 
       this.fetchNetworkInfo();
@@ -467,6 +471,7 @@ class NdiStreamService {
         clearInterval(this.statusPollTimer);
         this.statusPollTimer = null;
       }
+      this.clearCachedVideos();
       this.syncConfigToServer(true);
     }
     this.notifySubscribers();
@@ -552,9 +557,23 @@ class NdiStreamService {
     }, intervalMs);
   }
 
+  private clearCachedVideos(): void {
+    for (const v of this.cachedVideos.values()) {
+      try {
+        v.pause();
+        v.removeAttribute('src');
+        v.load();
+      } catch {
+        // ignore
+      }
+    }
+    this.cachedVideos.clear();
+  }
+
   private getImageElement(dataUrl: string): HTMLImageElement | null {
-    if (!dataUrl || dataUrl === '__CACHED__') return null;
-    const existing = this.cachedImages.get(dataUrl);
+    const resolved = resolveMediaPlaybackUrlSync(dataUrl);
+    if (!resolved) return null;
+    const existing = this.cachedImages.get(resolved);
     if (existing) {
       return existing.complete && existing.naturalWidth > 0 ? existing : null;
     }
@@ -562,9 +581,92 @@ class NdiStreamService {
       this.cachedImages.clear();
     }
     const img = new Image();
-    img.src = dataUrl;
-    this.cachedImages.set(dataUrl, img);
+    img.src = resolved;
+    this.cachedImages.set(resolved, img);
     return img.complete && img.naturalWidth > 0 ? img : null;
+  }
+
+  private getVideoElement(rawUrl: string): HTMLVideoElement | null {
+    if (typeof document === 'undefined') return null;
+    const resolved = resolveMediaPlaybackUrlSync(rawUrl);
+    if (!resolved) return null;
+
+    const existing = this.cachedVideos.get(resolved);
+    if (existing) {
+      if (existing.paused && existing.readyState >= 2) {
+        existing.muted = true;
+        existing.play().catch(() => {});
+      }
+      return existing.readyState >= 2 && existing.videoWidth > 0 ? existing : null;
+    }
+
+    if (this.cachedVideos.size >= 12) {
+      const oldestKey = this.cachedVideos.keys().next().value;
+      if (oldestKey) {
+        const oldVid = this.cachedVideos.get(oldestKey);
+        if (oldVid) {
+          try {
+            oldVid.pause();
+            oldVid.removeAttribute('src');
+            oldVid.load();
+          } catch {
+            // ignore
+          }
+        }
+        this.cachedVideos.delete(oldestKey);
+      }
+    }
+
+    const video = document.createElement('video');
+    video.muted = true;
+    video.defaultMuted = true;
+    video.loop = true;
+    video.autoplay = true;
+    video.playsInline = true;
+    video.preload = 'auto';
+    if (resolved.startsWith('http://') || resolved.startsWith('https://')) {
+      video.crossOrigin = 'anonymous';
+    }
+    video.oncanplay = () => {
+      this.lastEncodedVisualSig = '';
+      if (video.paused) {
+        video.muted = true;
+        video.play().catch(() => {});
+      }
+    };
+    video.src = resolved;
+    video.play().catch(() => {});
+    this.cachedVideos.set(resolved, video);
+    return video.readyState >= 2 && video.videoWidth > 0 ? video : null;
+  }
+
+  private drawMediaBox(
+    ctx: CanvasRenderingContext2D,
+    media: CanvasImageSource,
+    natW: number,
+    natH: number,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    fit: 'cover' | 'contain',
+    opacity: number
+  ): void {
+    if (natW <= 0 || natH <= 0 || w <= 0 || h <= 0) return;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(x, y, w, h);
+    ctx.clip();
+    ctx.globalAlpha = Math.min(1, Math.max(0, opacity / 100));
+
+    const scale =
+      fit === 'contain' ? Math.min(w / natW, h / natH) : Math.max(w / natW, h / natH);
+    const drawW = natW * scale;
+    const drawH = natH * scale;
+    const drawX = x + (w - drawW) / 2;
+    const drawY = y + (h - drawH) / 2;
+    ctx.drawImage(media, drawX, drawY, drawW, drawH);
+    ctx.restore();
   }
 
   private renderAndTransmitFrame(): void {
@@ -624,6 +726,9 @@ class NdiStreamService {
     const blinkBucket = Math.floor(nowMs / 500);
     const pulseBucket = Math.floor(nowMs / 120);
 
+    const videoFrameBucket = Math.floor(nowMs / 100);
+    let hasActiveVideoBg = false;
+
     // Deduplicate identical visual frames so we don't re-encode 1280x720 canvas & 3.7MB bitmaps
     // 10x/sec when the displayed second and visual overlays have not changed!
     // Native NDI C++ keepalive continues delivering the latest frame smoothly at full cadence.
@@ -635,7 +740,19 @@ class NdiStreamService {
       const needsBlink = Boolean(c?.alertOnOff && (c.status === 'running' || c.status === 'overtime'));
       const needsPulse = Boolean(c?.alertFlash && prefs.flashAlertsEnabled !== false && (c.status === 'running' || c.status === 'overtime'));
       const needsClock = Boolean(c?.activeTimer?.type === 'digital_clock');
-      visualSig += `|${lid}:${c?.activeTimer?.id || ''}:${c?.activeTimer?.name || ''}:${c?.status || 'idle'}:${secRounded}:${c?.isOvertime ? 1 : 0}:${c?.activeAlertLevel || 'none'}:${c?.alertColor || ''}:${pctRounded}:${needsBlink ? blinkBucket : 0}:${needsPulse ? pulseBucket : 0}:${needsClock ? clockSecBucket : 0}`;
+      const lidBgUrl =
+        resolveBackgroundImageForList(prefs, lid) ||
+        c?.backgroundImageUrl ||
+        (lid === payload?.activeListId ? payload?.backgroundImageUrl : '') ||
+        '';
+      if (!status.alphaChannel && !isBlackout && isVideoMediaUrl(lidBgUrl)) {
+        const vid = this.getVideoElement(lidBgUrl);
+        if (vid) hasActiveVideoBg = true;
+      }
+      visualSig += `|${lid}:${c?.activeTimer?.id || ''}:${c?.activeTimer?.name || ''}:${c?.status || 'idle'}:${secRounded}:${c?.isOvertime ? 1 : 0}:${c?.activeAlertLevel || 'none'}:${c?.alertColor || ''}:${pctRounded}:${needsBlink ? blinkBucket : 0}:${needsPulse ? pulseBucket : 0}:${needsClock ? clockSecBucket : 0}:${lidBgUrl}`;
+    }
+    if (hasActiveVideoBg) {
+      visualSig += `|vid:${videoFrameBucket}`;
     }
 
     if (visualSig === this.lastEncodedVisualSig && nowMs - this.lastEncodedFrameAt < 1000) {
@@ -840,15 +957,18 @@ class NdiStreamService {
         cueSummary?.backgroundImageUrl ||
         (listId === payload?.activeListId ? payload?.backgroundImageUrl : '') ||
         '';
-      const bgImg = this.getImageElement(bgUrl);
-      if (bgImg) {
-        ctx.save();
-        ctx.globalAlpha = Math.min(
-          1,
-          Math.max(0, (prefs.backgroundImageOpacity ?? 100) / 100)
-        );
-        ctx.drawImage(bgImg, 0, 0, cw, ch);
-        ctx.restore();
+      const bgFit = prefs.backgroundFit || 'cover';
+      const bgOpacity = prefs.backgroundImageOpacity ?? 100;
+      if (isVideoMediaUrl(bgUrl)) {
+        const bgVid = this.getVideoElement(bgUrl);
+        if (bgVid) {
+          this.drawMediaBox(ctx, bgVid, bgVid.videoWidth, bgVid.videoHeight, 0, 0, cw, ch, bgFit, bgOpacity);
+        }
+      } else {
+        const bgImg = this.getImageElement(bgUrl);
+        if (bgImg) {
+          this.drawMediaBox(ctx, bgImg, bgImg.naturalWidth, bgImg.naturalHeight, 0, 0, cw, ch, bgFit, bgOpacity);
+        }
       }
     }
 
@@ -1098,9 +1218,18 @@ class NdiStreamService {
 
         const listBg =
           resolveBackgroundImageForList(prefs, item.listId) || item.backgroundImageUrl || '';
-        const bgImg = this.getImageElement(listBg);
-        if (bgImg) {
-          ctx.drawImage(bgImg, x, y, cellW, cellH);
+        const bgFit = prefs.backgroundFit || 'cover';
+        const bgOpacity = prefs.backgroundImageOpacity ?? 100;
+        if (isVideoMediaUrl(listBg)) {
+          const bgVid = this.getVideoElement(listBg);
+          if (bgVid) {
+            this.drawMediaBox(ctx, bgVid, bgVid.videoWidth, bgVid.videoHeight, x, y, cellW, cellH, bgFit, bgOpacity);
+          }
+        } else {
+          const bgImg = this.getImageElement(listBg);
+          if (bgImg) {
+            this.drawMediaBox(ctx, bgImg, bgImg.naturalWidth, bgImg.naturalHeight, x, y, cellW, cellH, bgFit, bgOpacity);
+          }
         }
       }
 

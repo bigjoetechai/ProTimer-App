@@ -4,7 +4,7 @@
  * Application Identity:
  * - Application Name: ProTimer
  * - Application ID: com.protimer.desktop
- * - Version: 3.0.4 (read dynamically from package.json)
+ * - Version: 3.5.0 (read dynamically from package.json)
  *
  * Implements:
  * 1. Single-Instance Lock & Windows Application User Model ID (`com.protimer.desktop`).
@@ -27,7 +27,7 @@
  *    `protimer-user-data.backup.json`) preserved across restarts, updates, and uninstalls.
  */
 
-const { app, BrowserWindow, screen, ipcMain, session, nativeImage, dialog, shell, powerSaveBlocker } = require('electron');
+const { app, BrowserWindow, screen, ipcMain, session, nativeImage, dialog, shell, powerSaveBlocker, powerMonitor } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
@@ -77,11 +77,16 @@ try {
   app.commandLine.appendSwitch('disable-background-timer-throttling');
   app.commandLine.appendSwitch('disable-renderer-backgrounding');
   app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+  // Prevents Win10/11 native occlusion tracking from suspending off-focus or multi-monitor display frames
+  app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
+  // Allows Chromium to always recover/restart the GPU compositor after long-running DXGI/TDR resets
+  app.commandLine.appendSwitch('disable-gpu-process-crash-limit');
 } catch {
   // Ignore if commandLine switches cannot be appended
 }
 
 let displayPowerSaveBlockerId = null;
+let appSuspensionBlockerId = null;
 function startDisplayPowerSaveBlocker() {
   try {
     if (displayPowerSaveBlockerId === null || !powerSaveBlocker.isStarted(displayPowerSaveBlockerId)) {
@@ -89,6 +94,14 @@ function startDisplayPowerSaveBlocker() {
     }
   } catch (err) {
     console.warn('[PowerSaveBlocker] Could not start prevent-display-sleep:', err && err.message);
+  }
+  // Companion app-suspension lock guarantees macOS App Nap and Linux D-Bus power suspension stay disabled
+  try {
+    if (appSuspensionBlockerId === null || !powerSaveBlocker.isStarted(appSuspensionBlockerId)) {
+      appSuspensionBlockerId = powerSaveBlocker.start('prevent-app-suspension');
+    }
+  } catch (err) {
+    console.warn('[PowerSaveBlocker] Could not start prevent-app-suspension:', err && err.message);
   }
 }
 
@@ -100,7 +113,15 @@ function stopDisplayPowerSaveBlocker() {
   } catch {
     // Ignore stop error
   }
+  try {
+    if (appSuspensionBlockerId !== null && powerSaveBlocker.isStarted(appSuspensionBlockerId)) {
+      powerSaveBlocker.stop(appSuspensionBlockerId);
+    }
+  } catch {
+    // Ignore stop error
+  }
   displayPowerSaveBlockerId = null;
+  appSuspensionBlockerId = null;
 }
 
 // =============================================================================
@@ -536,8 +557,9 @@ function handleEmbeddedLanApi(req, res) {
       'X-Content-Type-Options': 'nosniff',
       'Cache-Control': 'no-store',
       'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-ProTimer-Console',
+      'Access-Control-Allow-Methods': 'GET, HEAD, POST, DELETE, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, Range, X-ProTimer-Console, X-File-Name, X-List-Id',
+      'Access-Control-Expose-Headers': 'Accept-Ranges, Content-Range, Content-Length',
     });
     res.end(JSON.stringify(payload));
   };
@@ -545,8 +567,9 @@ function handleEmbeddedLanApi(req, res) {
   if (method === 'OPTIONS') {
     res.writeHead(204, {
       'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-ProTimer-Console',
+      'Access-Control-Allow-Methods': 'GET, HEAD, POST, DELETE, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, Range, X-ProTimer-Console, X-File-Name, X-List-Id',
+      'Access-Control-Expose-Headers': 'Accept-Ranges, Content-Range, Content-Length',
     });
     res.end();
     return true;
@@ -1385,7 +1408,275 @@ function handleEmbeddedLanApi(req, res) {
     return true;
   }
 
+  // POST /api/lan/media (Upload background video or image as raw stream)
+  if (pathname === '/api/lan/media' && method === 'POST') {
+    const queryStr = url.includes('?') ? url.split('?')[1] : '';
+    const params = new URLSearchParams(queryStr);
+    const rawFileName =
+      params.get('fileName') ||
+      (typeof req.headers['x-file-name'] === 'string'
+        ? decodeURIComponent(req.headers['x-file-name'])
+        : 'background.mp4');
+    const rawListId =
+      params.get('listId') ||
+      (typeof req.headers['x-list-id'] === 'string' ? req.headers['x-list-id'] : 'list');
+    const contentType =
+      typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : '';
+
+    const { ext, mime, isVideo } = resolveEmbeddedMediaExtAndMime(rawFileName, contentType);
+    const safeList = rawListId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24) || 'list';
+    const storedName = `bg_${safeList}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`;
+    const mediaDir = getEmbeddedMediaDir();
+
+    fs.promises
+      .mkdir(mediaDir, { recursive: true })
+      .then(() => {
+        const destPath = path.join(mediaDir, storedName);
+        let receivedBytes = 0;
+        let finished = false;
+        const writeStream = fs.createWriteStream(destPath);
+
+        const cleanupFailed = async () => {
+          try {
+            writeStream.destroy();
+          } catch {
+            // ignore
+          }
+          try {
+            await fs.promises.unlink(destPath);
+          } catch {
+            // ignore
+          }
+        };
+
+        req.on('data', (chunk) => {
+          if (finished) return;
+          const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+          receivedBytes += buf.length;
+          if (receivedBytes > MAX_EMBEDDED_BG_MEDIA_BYTES) {
+            finished = true;
+            cleanupFailed().finally(() => {
+              sendJson(413, { success: false, error: 'Media file exceeds 500 MB limit' });
+              try {
+                req.destroy();
+              } catch {
+                // ignore
+              }
+            });
+            return;
+          }
+          if (!writeStream.write(buf)) {
+            req.pause();
+            writeStream.once('drain', () => {
+              if (!finished) req.resume();
+            });
+          }
+        });
+
+        req.on('end', () => {
+          if (finished) return;
+          finished = true;
+          writeStream.end(() => {
+            sendJson(200, {
+              success: true,
+              url: `/api/lan/media/${storedName}`,
+              fileName: path.basename(rawFileName || storedName),
+              mediaType: isVideo ? 'video' : 'image',
+              mimeType: mime,
+              size: receivedBytes,
+            });
+          });
+        });
+
+        req.on('error', () => {
+          if (finished) return;
+          finished = true;
+          cleanupFailed().finally(() => {
+            sendJson(500, { success: false, error: 'Media upload stream error' });
+          });
+        });
+
+        writeStream.on('error', () => {
+          if (finished) return;
+          finished = true;
+          cleanupFailed().finally(() => {
+            sendJson(500, { success: false, error: 'Failed writing media file' });
+          });
+        });
+      })
+      .catch((err) => {
+        sendJson(500, {
+          success: false,
+          error: (err && err.message) || 'Failed to prepare media directory',
+        });
+      });
+    return true;
+  }
+
+  // GET / HEAD / DELETE /api/lan/media/:fileName (Stream video/image with HTTP Range 206 support)
+  if (pathname.startsWith('/api/lan/media/')) {
+    let requestedFile = '';
+    try {
+      requestedFile = decodeURIComponent(pathname.slice('/api/lan/media/'.length));
+    } catch {
+      requestedFile = '';
+    }
+    if (!requestedFile || !/^[a-zA-Z0-9._-]+$/.test(requestedFile) || requestedFile.includes('..')) {
+      sendJson(400, { error: 'Invalid media filename' });
+      return true;
+    }
+
+    const mediaDir = path.resolve(getEmbeddedMediaDir());
+    const filePath = path.resolve(mediaDir, requestedFile);
+    if (!filePath.startsWith(mediaDir + path.sep)) {
+      sendJson(403, { error: 'Forbidden' });
+      return true;
+    }
+
+    if (method === 'DELETE') {
+      fs.promises
+        .unlink(filePath)
+        .catch(() => {})
+        .finally(() => sendJson(200, { success: true }));
+      return true;
+    }
+
+    if (method === 'GET' || method === 'HEAD') {
+      fs.promises
+        .stat(filePath)
+        .then((stat) => {
+          if (!stat.isFile()) {
+            sendJson(404, { error: 'Media file not found' });
+            return;
+          }
+          const ext = path.extname(filePath).toLowerCase();
+          const contentType = EMBEDDED_BG_MEDIA_MIME_BY_EXT[ext] || 'application/octet-stream';
+          const total = stat.size;
+          const rangeHeader = req.headers.range;
+
+          if (rangeHeader && total > 0) {
+            const match = /^bytes=(\d*)-(\d*)$/.exec(String(rangeHeader).trim());
+            if (!match) {
+              res.writeHead(416, {
+                'Content-Range': `bytes */${total}`,
+                'Access-Control-Allow-Origin': '*',
+              });
+              res.end();
+              return;
+            }
+            const start = match[1] ? parseInt(match[1], 10) : 0;
+            const end = match[2] ? Math.min(parseInt(match[2], 10), total - 1) : total - 1;
+            if (Number.isNaN(start) || Number.isNaN(end) || start > end || start >= total) {
+              res.writeHead(416, {
+                'Content-Range': `bytes */${total}`,
+                'Access-Control-Allow-Origin': '*',
+              });
+              res.end();
+              return;
+            }
+            const chunkSize = end - start + 1;
+            res.writeHead(206, {
+              'Content-Range': `bytes ${start}-${end}/${total}`,
+              'Accept-Ranges': 'bytes',
+              'Content-Length': chunkSize,
+              'Content-Type': contentType,
+              'Cache-Control': 'public, max-age=31536000, immutable',
+              'Access-Control-Allow-Origin': '*',
+              'Access-Control-Expose-Headers': 'Accept-Ranges, Content-Range, Content-Length',
+            });
+            if (method === 'HEAD') {
+              res.end();
+              return;
+            }
+            const stream = fs.createReadStream(filePath, { start, end });
+            stream.on('error', () => {
+              if (!res.writableEnded) res.end();
+            });
+            req.on('close', () => stream.destroy());
+            stream.pipe(res);
+            return;
+          }
+
+          res.writeHead(200, {
+            'Accept-Ranges': 'bytes',
+            'Content-Length': total,
+            'Content-Type': contentType,
+            'Cache-Control': 'public, max-age=31536000, immutable',
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Expose-Headers': 'Accept-Ranges, Content-Range, Content-Length',
+          });
+          if (method === 'HEAD') {
+            res.end();
+            return;
+          }
+          const stream = fs.createReadStream(filePath);
+          stream.on('error', () => {
+            if (!res.writableEnded) res.end();
+          });
+          req.on('close', () => stream.destroy());
+          stream.pipe(res);
+        })
+        .catch(() => {
+          sendJson(404, { error: 'Media file not found' });
+        });
+      return true;
+    }
+  }
+
   return false;
+}
+
+const MAX_EMBEDDED_BG_MEDIA_BYTES = 500 * 1024 * 1024;
+
+const EMBEDDED_BG_MEDIA_MIME_BY_EXT = {
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.m4v': 'video/x-m4v',
+  '.ogv': 'video/ogg',
+  '.ogg': 'video/ogg',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.svg': 'image/svg+xml',
+};
+
+const EMBEDDED_BG_EXT_BY_MIME = {
+  'video/mp4': '.mp4',
+  'video/webm': '.webm',
+  'video/quicktime': '.mov',
+  'video/x-m4v': '.m4v',
+  'video/ogg': '.ogv',
+  'application/ogg': '.ogv',
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+  'image/svg+xml': '.svg',
+};
+
+function getEmbeddedMediaDir() {
+  try {
+    return path.join(app.getPath('userData'), 'media');
+  } catch {
+    return path.join(os.tmpdir(), 'protimer-media');
+  }
+}
+
+function resolveEmbeddedMediaExtAndMime(fileName, mimeType) {
+  const cleanMime = String(mimeType || '').split(';')[0].trim().toLowerCase();
+  const rawExt = path.extname(fileName || '').toLowerCase();
+  const validExt = EMBEDDED_BG_MEDIA_MIME_BY_EXT[rawExt]
+    ? rawExt
+    : EMBEDDED_BG_EXT_BY_MIME[cleanMime] || '.mp4';
+  const resolvedMime =
+    EMBEDDED_BG_MEDIA_MIME_BY_EXT[validExt] || cleanMime || 'application/octet-stream';
+  const isVideo =
+    resolvedMime.startsWith('video/') ||
+    ['.mp4', '.webm', '.mov', '.m4v', '.ogv', '.ogg'].includes(validExt);
+  return { ext: validExt, mime: resolvedMime, isVideo };
 }
 
 const MIME_TYPES = {
@@ -1397,6 +1688,8 @@ const MIME_TYPES = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
   '.woff': 'font/woff',
@@ -1404,6 +1697,12 @@ const MIME_TYPES = {
   '.ttf': 'font/ttf',
   '.wav': 'audio/wav',
   '.mp3': 'audio/mpeg',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.m4v': 'video/x-m4v',
+  '.ogv': 'video/ogg',
+  '.ogg': 'video/ogg',
 };
 
 function startEmbeddedProductionServer() {
@@ -1983,14 +2282,19 @@ function attachWindowRecovery(win, label, getReloadUrl, options = {}) {
         } else {
           win.webContents.reloadIgnoringCache();
         }
-        if (options.restoreFullscreen) {
-          win.once('did-finish-load', () => {
-            if (win && !win.isDestroyed()) {
+        win.once('did-finish-load', () => {
+          if (win && !win.isDestroyed()) {
+            try {
+              win.webContents.invalidate();
+            } catch {
+              // ignore
+            }
+            if (options.restoreFullscreen) {
               win.setFullScreen(true);
               win.show();
             }
-          });
-        }
+          }
+        });
       } catch (err) {
         console.warn(`[Recovery] Reload failed for ${label}:`, err && err.message);
       }
@@ -2001,6 +2305,12 @@ function attachWindowRecovery(win, label, getReloadUrl, options = {}) {
     const reason = (details && details.reason) || 'unknown';
     if (reason === 'clean-exit') return;
     attemptSafeReload(`render-process-gone:${reason}`);
+  });
+
+  win.webContents.on('did-fail-load', (_event, errorCode, _errorDescription, _validatedURL, isMainFrame) => {
+    // Ignore benign navigation cancellations (-3 ERR_ABORTED)
+    if (!isMainFrame || errorCode === -3) return;
+    attemptSafeReload(`did-fail-load:${errorCode}`);
   });
 
   win.on('unresponsive', () => {
@@ -2099,6 +2409,14 @@ function createMainWindow() {
     }
 
     if (!isTrustedAppUrl) {
+      try {
+        const externalParsed = new URL(url);
+        if (externalParsed.protocol === 'https:') {
+          void shell.openExternal(externalParsed.toString());
+        }
+      } catch {
+        // Ignore malformed external URLs
+      }
       return { action: 'deny' };
     }
 
@@ -2459,7 +2777,8 @@ function openPresenterWindow() {
     minWidth: 150,
     minHeight: 90,
     frame: false,
-    transparent: true,
+    // Windows DWM transparent HWND swapchains frequently stall or go black on multi-hour runs
+    transparent: process.platform !== 'win32',
     roundedCorners: true,
     resizable: true,
     minimizable: false,
@@ -2471,7 +2790,7 @@ function openPresenterWindow() {
     show: false,
     paintWhenInitiallyHidden: true,
     icon: getAppIconPath(),
-    backgroundColor: '#00000000',
+    backgroundColor: process.platform === 'win32' ? '#000000' : '#00000000',
     title: 'ProTimer - Presenter',
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -3080,6 +3399,76 @@ ipcMain.handle('get-app-info', async () => {
     userDataPath: app.getPath('userData'),
     lanPort: activeLanPort,
   };
+});
+
+ipcMain.handle('save-background-media', async (_event, payload) => {
+  try {
+    // In Electron dev mode, Vite/Express server.ts handles /api/lan/media directly over HTTP
+    if (isDev || !embeddedServer) {
+      return { success: false, fallbackToHttp: true };
+    }
+    if (!payload || typeof payload !== 'object') {
+      return { success: false, error: 'Invalid media payload' };
+    }
+    const rawFileName = typeof payload.fileName === 'string' ? payload.fileName : 'background.mp4';
+    const rawListId = typeof payload.listId === 'string' ? payload.listId : 'list';
+    const mimeType = typeof payload.mimeType === 'string' ? payload.mimeType : '';
+    const { ext, mime, isVideo } = resolveEmbeddedMediaExtAndMime(rawFileName, mimeType);
+    const safeList = rawListId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24) || 'list';
+    const storedName = `bg_${safeList}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`;
+    const mediaDir = getEmbeddedMediaDir();
+    await fs.promises.mkdir(mediaDir, { recursive: true });
+    const destPath = path.join(mediaDir, storedName);
+
+    if (typeof payload.sourcePath === 'string' && payload.sourcePath) {
+      const stat = await fs.promises.stat(payload.sourcePath);
+      if (stat.size > MAX_EMBEDDED_BG_MEDIA_BYTES) {
+        return { success: false, error: 'Media file exceeds 500 MB limit' };
+      }
+      await fs.promises.copyFile(payload.sourcePath, destPath);
+    } else if (payload.buffer) {
+      const buf = Buffer.from(payload.buffer);
+      if (buf.length > MAX_EMBEDDED_BG_MEDIA_BYTES) {
+        return { success: false, error: 'Media file exceeds 500 MB limit' };
+      }
+      await fs.promises.writeFile(destPath, buf);
+    } else {
+      return { success: false, error: 'Missing media source' };
+    }
+
+    return {
+      success: true,
+      url: `/api/lan/media/${storedName}`,
+      fileName: path.basename(rawFileName || storedName),
+      mediaType: isVideo ? 'video' : 'image',
+      mimeType: mime,
+    };
+  } catch (err) {
+    return {
+      success: false,
+      error: (err && err.message) || 'Failed to save background media',
+    };
+  }
+});
+
+ipcMain.handle('delete-background-media', async (_event, mediaUrl) => {
+  try {
+    if (isDev || !embeddedServer || typeof mediaUrl !== 'string') return false;
+    const prefix = '/api/lan/media/';
+    const idx = mediaUrl.indexOf(prefix);
+    if (idx === -1) return false;
+    const filePart = decodeURIComponent(mediaUrl.slice(idx + prefix.length).split('?')[0].split('#')[0]);
+    if (!filePart || !/^[a-zA-Z0-9._-]+$/.test(filePart) || filePart.includes('..')) {
+      return false;
+    }
+    const mediaDir = path.resolve(getEmbeddedMediaDir());
+    const filePath = path.resolve(mediaDir, filePart);
+    if (!filePath.startsWith(mediaDir + path.sep)) return false;
+    await fs.promises.unlink(filePath);
+    return true;
+  } catch {
+    return false;
+  }
 });
 
 let cachedSystemFonts = null;
@@ -3737,31 +4126,57 @@ app.whenReady().then(async () => {
   createMainWindow();
   setupAutoUpdater();
 
-  // Monitor GPU / utility child process crashes and auto-refresh displays if GPU resets
+  const getAllLiveWindows = () => {
+    return [
+      mainWindow,
+      previewWindow,
+      multiPreviewWindow,
+      presenterWindow,
+      multiOutputWindow,
+      ...Array.from(outputWindowsByList.values()).map((entry) => entry && entry.win),
+      ...Array.from(secondaryWindows),
+    ].filter((win) => win && !win.isDestroyed());
+  };
+
+  const repaintAllLiveWindows = (sourceReason) => {
+    for (const win of getAllLiveWindows()) {
+      try {
+        if (win.webContents && !win.webContents.isDestroyed()) {
+          win.webContents.invalidate();
+          win.webContents
+            .executeJavaScript('window.dispatchEvent(new Event("resize")); document.body && void document.body.offsetHeight;')
+            .catch(() => {});
+        }
+      } catch (err) {
+        console.warn(`[Recovery] Window repaint failed (${sourceReason}):`, err && err.message);
+      }
+    }
+  };
+
+  // Monitor GPU / utility child process crashes and auto-refresh ALL windows & displays if GPU resets
   app.on('child-process-gone', (_event, details) => {
     const type = (details && details.type) || 'unknown';
     const reason = (details && details.reason) || 'unknown';
     if (reason === 'clean-exit') return;
     console.warn(`[Recovery] Child process gone (${type}: ${reason})`);
     if (type === 'GPU') {
-      const displayWindows = [
-        previewWindow,
-        multiPreviewWindow,
-        presenterWindow,
-        multiOutputWindow,
-        ...Array.from(outputWindowsByList.values()).map((entry) => entry && entry.win),
-      ];
-      for (const win of displayWindows) {
-        try {
-          if (win && !win.isDestroyed()) {
-            win.webContents.invalidate();
-          }
-        } catch {
-          // ignore
-        }
-      }
+      repaintAllLiveWindows(`GPU:${reason}`);
+      setTimeout(() => repaintAllLiveWindows(`GPU-delayed:${reason}`), 400);
     }
   });
+
+  if (powerMonitor) {
+    powerMonitor.on('resume', () => {
+      startDisplayPowerSaveBlocker();
+      notifyDisplaysChanged();
+      repaintAllLiveWindows('power-resume');
+    });
+    powerMonitor.on('unlock-screen', () => {
+      startDisplayPowerSaveBlocker();
+      notifyDisplaysChanged();
+      repaintAllLiveWindows('unlock-screen');
+    });
+  }
 
   screen.on('display-added', () => {
     notifyDisplaysChanged();
@@ -3774,9 +4189,14 @@ app.whenReady().then(async () => {
 
   screen.on('display-metrics-changed', () => {
     notifyDisplaysChanged();
+    repaintAllLiveWindows('display-metrics-changed');
   });
 
-  app.on('activate', () => {
+  app.on('activate', async () => {
+    startDisplayPowerSaveBlocker();
+    if (!embeddedServer) {
+      await startEmbeddedProductionServer();
+    }
     if (BrowserWindow.getAllWindows().length === 0) {
       createMainWindow();
     }
@@ -3789,6 +4209,14 @@ app.on('before-quit', () => {
     clearInterval(embeddedSseKeepaliveTimer);
     embeddedSseKeepaliveTimer = null;
   }
+  if (embeddedServer) {
+    try {
+      embeddedServer.close();
+    } catch {
+      // Ignore close error
+    }
+    embeddedServer = null;
+  }
   if (previewWindow && !previewWindow.isDestroyed()) {
     saveSecondaryWindowBounds('preview', previewWindow.getBounds(), true);
   }
@@ -3799,15 +4227,16 @@ app.on('before-quit', () => {
 });
 
 app.on('window-all-closed', () => {
-  stopDisplayPowerSaveBlocker();
-  if (embeddedServer) {
-    try {
-      embeddedServer.close();
-    } catch {
-      // Ignore close error
-    }
-  }
   if (process.platform !== 'darwin') {
+    stopDisplayPowerSaveBlocker();
+    if (embeddedServer) {
+      try {
+        embeddedServer.close();
+      } catch {
+        // Ignore close error
+      }
+      embeddedServer = null;
+    }
     app.quit();
   }
 });

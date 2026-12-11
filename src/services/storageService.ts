@@ -17,9 +17,10 @@ import {
 
 const DB_NAME = 'protimer_local_db';
 const LEGACY_DB_NAME = 'cuetimer_local_db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const TIMERS_STORE = 'timers';
 const LISTS_STORE = 'lists';
+const MEDIA_STORE = 'media';
 const PREFS_KEY = 'protimer_preferences';
 const LEGACY_PREFS_KEY = 'cuetimer_preferences';
 const RUN_LOGS_KEY = 'protimer_run_logs';
@@ -64,6 +65,9 @@ class StorageService {
         }
         if (!db.objectStoreNames.contains(LISTS_STORE)) {
           db.createObjectStore(LISTS_STORE, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(MEDIA_STORE)) {
+          db.createObjectStore(MEDIA_STORE, { keyPath: 'id' });
         }
       },
     });
@@ -364,6 +368,60 @@ class StorageService {
     }
     await tx.done;
     this.scheduleNativeSync();
+  }
+
+  // --- BACKGROUND MEDIA BLOBS (IndexedDB fallback when HTTP/Electron media server is unavailable) ---
+  public async saveMediaBlob(file: Blob, fileName?: string): Promise<string> {
+    if (!this.dbPromise) return '';
+    try {
+      const db = await this.dbPromise;
+      const id = `media_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+      const resolvedName = fileName || (file as File).name || 'background';
+      const resolvedMime = file.type || '';
+      await db.put(MEDIA_STORE, {
+        id,
+        blob: file,
+        mimeType: resolvedMime,
+        fileName: resolvedName,
+        updatedAt: Date.now(),
+      });
+      const isVid =
+        resolvedMime.toLowerCase().startsWith('video/') ||
+        /\.(mp4|webm|mov|m4v|ogv|ogg)$/i.test(resolvedName);
+      return `idb-media://${id}${isVid ? '#video' : ''}`;
+    } catch (e) {
+      console.warn('Failed to store media blob in IndexedDB:', e);
+      return '';
+    }
+  }
+
+  public async getMediaBlob(idOrUrl: string): Promise<Blob | null> {
+    if (!this.dbPromise || !idOrUrl) return null;
+    try {
+      const id = idOrUrl.startsWith('idb-media://')
+        ? idOrUrl.slice('idb-media://'.length).split('?')[0].split('#')[0]
+        : idOrUrl;
+      if (!id) return null;
+      const db = await this.dbPromise;
+      const record = await db.get(MEDIA_STORE, id);
+      return record && record.blob instanceof Blob ? record.blob : null;
+    } catch {
+      return null;
+    }
+  }
+
+  public async deleteMediaBlob(idOrUrl: string): Promise<void> {
+    if (!this.dbPromise || !idOrUrl) return;
+    try {
+      const id = idOrUrl.startsWith('idb-media://')
+        ? idOrUrl.slice('idb-media://'.length).split('?')[0].split('#')[0]
+        : idOrUrl;
+      if (!id) return;
+      const db = await this.dbPromise;
+      await db.delete(MEDIA_STORE, id);
+    } catch {
+      // Ignore cleanup errors
+    }
   }
 }
 

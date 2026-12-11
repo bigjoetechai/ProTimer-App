@@ -7,7 +7,7 @@
  * NDI, Stage, LAN, and Main Console).
  */
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AppPreferences,
   DEFAULT_PREFERENCES,
@@ -18,8 +18,10 @@ import {
   SizesPositionTargetExtras,
   SizesPositionTargetTab,
   ensureBebasCountdownDefault,
+  isVideoMediaUrl,
 } from '../types';
 import { storageService } from '../services/storageService';
+import { resolveApiUrl } from '../utils/apiUrl';
 
 if (typeof document !== 'undefined' && (document as any).fonts?.load) {
   try {
@@ -714,3 +716,200 @@ export function getLogoLocationClasses(location?: string): string {
       return 'top-4 right-6';
   }
 }
+
+const idbObjectUrlCache = new Map<string, string>();
+const idbPendingLookups = new Map<string, Promise<string>>();
+
+/**
+ * Resolves a stored media URL (relative `/api/lan/media/...`, `idb-media://...`, or Data/HTTP URL)
+ * to a playable URL synchronously if cached, triggering background IndexedDB hydration when needed.
+ */
+export function resolveMediaPlaybackUrlSync(rawUrl?: string | null): string {
+  const clean = sanitizeImageUrl(rawUrl);
+  if (!clean) return '';
+  if (clean.startsWith('/api/')) {
+    return resolveApiUrl(clean);
+  }
+  if (clean.startsWith('idb-media://')) {
+    const cached = idbObjectUrlCache.get(clean);
+    if (cached) return cached;
+    void preloadMediaPlaybackUrl(clean);
+    return '';
+  }
+  return clean;
+}
+
+export function preloadMediaPlaybackUrl(rawUrl?: string | null): Promise<string> {
+  const clean = sanitizeImageUrl(rawUrl);
+  if (!clean) return Promise.resolve('');
+  if (clean.startsWith('/api/')) {
+    return Promise.resolve(resolveApiUrl(clean));
+  }
+  if (!clean.startsWith('idb-media://')) {
+    return Promise.resolve(clean);
+  }
+  const existing = idbObjectUrlCache.get(clean);
+  if (existing) return Promise.resolve(existing);
+
+  const pending = idbPendingLookups.get(clean);
+  if (pending) return pending;
+
+  const lookup = storageService
+    .getMediaBlob(clean)
+    .then((blob) => {
+      idbPendingLookups.delete(clean);
+      if (!blob || typeof URL === 'undefined') return '';
+      if (idbObjectUrlCache.size > 24) {
+        for (const [k, objUrl] of idbObjectUrlCache.entries()) {
+          try {
+            URL.revokeObjectURL(objUrl);
+          } catch {
+            // ignore
+          }
+          idbObjectUrlCache.delete(k);
+          break;
+        }
+      }
+      const objectUrl = URL.createObjectURL(blob);
+      idbObjectUrlCache.set(clean, objectUrl);
+      return objectUrl;
+    })
+    .catch(() => {
+      idbPendingLookups.delete(clean);
+      return '';
+    });
+
+  idbPendingLookups.set(clean, lookup);
+  return lookup;
+}
+
+/**
+ * Reactive hook resolving any background image/video URL (Data URL, Electron/LAN HTTP media URL,
+ * or IndexedDB `idb-media://` URL) into a directly playable `src`.
+ */
+export function useResolvedMediaUrl(rawUrl?: string | null): string {
+  const [resolved, setResolved] = useState<string>(() => resolveMediaPlaybackUrlSync(rawUrl));
+
+  useEffect(() => {
+    const syncVal = resolveMediaPlaybackUrlSync(rawUrl);
+    setResolved(syncVal);
+    const clean = sanitizeImageUrl(rawUrl);
+    if (!clean || !clean.startsWith('idb-media://') || syncVal) {
+      return;
+    }
+    let cancelled = false;
+    void preloadMediaPlaybackUrl(clean).then((url) => {
+      if (!cancelled && url) {
+        setResolved(url);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [rawUrl]);
+
+  return resolved;
+}
+
+export interface BackgroundMediaProps {
+  src?: string | null;
+  fit?: 'cover' | 'contain';
+  opacity?: number;
+  mediaType?: 'image' | 'video';
+  fileName?: string;
+  className?: string;
+  style?: React.CSSProperties;
+  gpuLayer?: boolean;
+}
+
+/**
+ * Renders either an optimized `<img>` or muted looping `<video>` background layer consistently
+ * across Fullscreen, Presenter, Preview, Multi-Timer, Stage, NDI, and Settings thumbnails.
+ */
+export const BackgroundMedia: React.FC<BackgroundMediaProps> = ({
+  src,
+  fit = 'cover',
+  opacity = 100,
+  mediaType,
+  fileName,
+  className,
+  style,
+  gpuLayer = true,
+}) => {
+  const playbackUrl = useResolvedMediaUrl(src);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const isVideo = isVideoMediaUrl(src, fileName, mediaType);
+
+  useEffect(() => {
+    if (!isVideo || !playbackUrl) return;
+    const videoEl = videoRef.current;
+    if (!videoEl) return;
+    videoEl.muted = true;
+    videoEl.defaultMuted = true;
+    if (videoEl.paused) {
+      videoEl.play().catch(() => {});
+    }
+  }, [isVideo, playbackUrl]);
+
+  if (!playbackUrl) return null;
+
+  const fitClass = fit === 'contain' ? 'object-contain' : 'object-cover';
+  const baseClass =
+    className ||
+    `absolute inset-0 w-full h-full pointer-events-none select-none z-0 ${fitClass}`;
+  const computedOpacity = Math.min(1, Math.max(0, (opacity ?? 100) / 100));
+  const mergedStyle: React.CSSProperties = {
+    opacity: computedOpacity,
+    ...(gpuLayer
+      ? {
+          transform: 'translateZ(0)',
+          backfaceVisibility: 'hidden',
+        }
+      : {}),
+    ...style,
+  };
+
+  if (isVideo) {
+    return (
+      <video
+        ref={videoRef}
+        key={playbackUrl}
+        src={playbackUrl}
+        autoPlay
+        loop
+        muted
+        playsInline
+        preload="auto"
+        disablePictureInPicture
+        controls={false}
+        onCanPlay={() => {
+          const v = videoRef.current;
+          if (v && v.paused) {
+            v.muted = true;
+            v.play().catch(() => {});
+          }
+        }}
+        onEnded={() => {
+          const v = videoRef.current;
+          if (v) {
+            v.currentTime = 0;
+            v.play().catch(() => {});
+          }
+        }}
+        className={baseClass}
+        style={mergedStyle}
+      />
+    );
+  }
+
+  return (
+    <img
+      src={playbackUrl}
+      alt=""
+      decoding="sync"
+      draggable={false}
+      className={baseClass}
+      style={mergedStyle}
+    />
+  );
+};

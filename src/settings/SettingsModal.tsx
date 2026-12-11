@@ -12,7 +12,7 @@
  */
 
 import React, { useState, useRef, useEffect } from 'react';
-import { X, Upload, Download, RotateCcw, Check, ChevronDown, ChevronUp, Radio, Copy, ExternalLink } from 'lucide-react';
+import { X, Upload, Download, RotateCcw, Check, ChevronDown, ChevronUp, Radio, Copy, ExternalLink, MessageSquarePlus, Send, Wand2, Loader2 } from 'lucide-react';
 import {
   AppPreferences,
   DEFAULT_PREFERENCES,
@@ -29,25 +29,33 @@ import {
   UpdateStatusInfo,
   extractNdiSourcePrefix,
   formatListNdiSourceName,
+  ListBackgroundImageConfig,
+  isVideoFileNameOrType,
+  isVideoMediaUrl,
 } from '../types';
 import { useTheme } from '../hooks';
 import { timerManagerService } from '../services/timerManager';
 import { ndiStreamService, NdiStreamStatus } from '../services/ndiStreamService';
 import { updateService } from '../services/updateService';
+import { storageService } from '../services/storageService';
+import { aiService } from '../services/aiService';
+import { resolveApiUrl } from '../utils/apiUrl';
 import { APP_VERSION_TAG } from '../constants/appVersion';
 import {
+  BackgroundMedia,
   COMMON_SYSTEM_FONTS,
-  renderTimeWithColonOffset,
-  resolveFontFamily,
-  resolveFontStyleCss,
   useSystemFonts,
 } from '../utilities/displayStyleHelper';
+import { FullscreenPreviewCanvas } from './FullscreenPreviewCanvas';
+
+export type SidePanelSection = 'style' | 'timer_list' | 'ndi' | 'updates' | 'feedback';
 
 interface SettingsModalProps {
   isOpen: boolean;
   preferences: AppPreferences;
   lists?: TimerList[];
   activeListId?: string;
+  initialSection?: SidePanelSection;
   onClose: () => void;
   onSave: (prefs: AppPreferences) => void;
 }
@@ -108,7 +116,86 @@ function readAndOptimizeImageFile(file: File, maxDimension = 1600): Promise<stri
   });
 }
 
-type SidePanelSection = 'style' | 'timer_list' | 'ndi' | 'updates';
+async function persistBackgroundVideoFile(
+  file: File,
+  listId: string
+): Promise<{ url: string; mimeType: string; error?: string }> {
+  const fallbackMime = file.type || 'video/mp4';
+
+  // 1. Electron packaged desktop native disk media store (fast file copy, zero HTTP payload overhead)
+  if (typeof window !== 'undefined' && window.electronAPI?.saveBackgroundMedia) {
+    try {
+      const ipcRes = await window.electronAPI.saveBackgroundMedia(file, listId);
+      if (ipcRes?.success && ipcRes.url) {
+        return { url: ipcRes.url, mimeType: ipcRes.mimeType || fallbackMime };
+      }
+      if (ipcRes && !ipcRes.fallbackToHttp && ipcRes.error) {
+        return { url: '', mimeType: fallbackMime, error: ipcRes.error };
+      }
+    } catch {
+      // Fall through to HTTP / IndexedDB fallback
+    }
+  }
+
+  // 2. Express / embedded HTTP media upload with HTTP Range 206 streaming support
+  try {
+    const uploadUrl = resolveApiUrl(
+      `/api/lan/media?listId=${encodeURIComponent(listId)}&fileName=${encodeURIComponent(file.name)}`
+    );
+    const res = await fetch(uploadUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': file.type || 'application/octet-stream',
+        'X-File-Name': encodeURIComponent(file.name || 'background.mp4'),
+        'X-List-Id': listId,
+      },
+      body: file,
+    });
+    if (res.ok) {
+      const data = await res.json().catch(() => null);
+      if (data?.success && typeof data.url === 'string' && data.url) {
+        return { url: data.url, mimeType: data.mimeType || fallbackMime };
+      }
+    }
+  } catch {
+    // Fall through to browser IndexedDB fallback
+  }
+
+  // 3. Offline / static browser fallback using IndexedDB Blob storage
+  const idbUrl = await storageService.saveMediaBlob(file, file.name);
+  if (idbUrl) {
+    return { url: idbUrl, mimeType: fallbackMime };
+  }
+  return { url: '', mimeType: fallbackMime, error: 'Unable to save video file.' };
+}
+
+function cleanupUnusedBackgroundMedia(
+  previousMap?: Record<string, ListBackgroundImageConfig>,
+  nextMap?: Record<string, ListBackgroundImageConfig>
+): void {
+  if (!previousMap) return;
+  const activeUrls = new Set(
+    Object.values(nextMap || {})
+      .map((entry) => entry?.dataUrl)
+      .filter((u): u is string => Boolean(u && u.trim()))
+  );
+
+  for (const prevEntry of Object.values(previousMap)) {
+    const oldUrl = prevEntry?.dataUrl?.trim();
+    if (!oldUrl || activeUrls.has(oldUrl)) continue;
+    if (oldUrl.startsWith('idb-media://')) {
+      void storageService.deleteMediaBlob(oldUrl);
+    } else if (oldUrl.startsWith('/api/lan/media/')) {
+      if (typeof window !== 'undefined' && window.electronAPI?.deleteBackgroundMedia) {
+        void window.electronAPI.deleteBackgroundMedia(oldUrl);
+      }
+      if (typeof fetch === 'function') {
+        void fetch(resolveApiUrl(oldUrl), { method: 'DELETE' }).catch(() => {});
+      }
+    }
+  }
+}
+
 type StyleSubTab =
   | 'general_settings'
   | 'sizes_positions'
@@ -488,6 +575,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   preferences,
   lists,
   activeListId,
+  initialSection,
   onClose,
   onSave,
 }) => {
@@ -499,12 +587,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       ...preferences,
     })
   );
-  const [activeSection, setActiveSection] = useState<SidePanelSection>('style');
+  const [activeSection, setActiveSection] = useState<SidePanelSection>(initialSection || 'style');
   const [activeStyleTab, setActiveStyleTab] = useState<StyleSubTab>('general_settings');
   const [activeSizesTargetTab, setActiveSizesTargetTab] =
     useState<SizesPositionTargetTab>('fullscreen_ndi_preview');
   const [hasUnappliedChanges, setHasUnappliedChanges] = useState(false);
   const [appliedFeedback, setAppliedFeedback] = useState(false);
+  const [feedbackCategory, setFeedbackCategory] = useState<'Bug Report' | 'Feature Request' | 'Display / Freeze Issue' | 'General Feedback'>('Bug Report');
+  const [feedbackTitle, setFeedbackTitle] = useState('');
+  const [feedbackMessage, setFeedbackMessage] = useState('');
+  const [includeEnvInfo, setIncludeEnvInfo] = useState(true);
+  const [feedbackStatus, setFeedbackStatus] = useState<string | null>(null);
   const [ndiStatus, setNdiStatus] = useState<NdiStreamStatus>(() =>
     ndiStreamService.getStatus()
   );
@@ -527,6 +620,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const pendingListBgTargetIdRef = useRef<string | null>(null);
   const listLogoImageInputRef = useRef<HTMLInputElement>(null);
   const pendingListLogoTargetIdRef = useRef<string | null>(null);
+  const [uploadingBgListId, setUploadingBgListId] = useState<string | null>(null);
+  const [bgMediaError, setBgMediaError] = useState<string | null>(null);
+  const [backdropPrompt, setBackdropPrompt] = useState('');
+  const [backdropTargetListId, setBackdropTargetListId] = useState(activeListId || '');
+  const [isGeneratingBackdrop, setIsGeneratingBackdrop] = useState(false);
 
   useEffect(() => {
     const unsubscribeNdi = ndiStreamService.subscribe((status) => {
@@ -549,10 +647,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           ...preferences,
         })
       );
+      if (initialSection) {
+        setActiveSection(initialSection);
+      }
+      setFeedbackStatus(null);
       setHasUnappliedChanges(false);
       setAppliedFeedback(false);
     }
-  }, [isOpen, preferences]);
+  }, [isOpen, preferences, initialSection]);
 
   useEffect(() => {
     return () => {
@@ -583,6 +685,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const handleApply = () => {
+    cleanupUnusedBackgroundMedia(preferences.listBackgroundImages, prefs.listBackgroundImages);
     onSave(prefs);
     if (prefs.theme === 'dark' || prefs.theme === 'light') {
       setTheme(prefs.theme);
@@ -642,6 +745,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     { id: 'timer_list', label: 'Timer List' },
     { id: 'ndi', label: 'NDI' },
     { id: 'updates', label: 'Updates' },
+    { id: 'feedback', label: 'Feedback' },
   ];
 
   const styleSubTabs: Array<{ id: StyleSubTab; label: string }> = [
@@ -1085,24 +1189,44 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         'glass-btn glass-btn-subtle w-[34px] h-[25px] flex items-center justify-center cursor-pointer text-[10px]';
 
                       return (
-                        <div className="space-y-5">
-                          {/* Display Target Selector Buttons */}
-                          <div className="flex items-center gap-1.5 flex-wrap pb-1">
-                            {SIZES_POSITION_TARGET_TABS.map((targetBtn) => {
-                              const isTargetActive = activeSizesTargetTab === targetBtn.id;
-                              return (
-                                <button
-                                  key={targetBtn.id}
-                                  type="button"
-                                  onClick={() => setActiveSizesTargetTab(targetBtn.id)}
-                                  className={`glass-btn glass-btn-subtle px-3.5 py-1 text-[12px] font-medium cursor-pointer ${
-                                    isTargetActive ? 'glass-btn-cyan-active font-semibold' : ''
-                                  }`}
-                                >
-                                  {targetBtn.label}
-                                </button>
-                              );
-                            })}
+                        <div className="space-y-4">
+                          {/* Sticky Target Tabs + Very Tiny Live Preview Bar (always visible before Apply) */}
+                          <div
+                            className={`sticky -top-5 z-20 -mx-5 px-5 pt-3 pb-3 border-b space-y-2.5 backdrop-blur-md ${
+                              isDark
+                                ? 'bg-[#0e141f]/95 border-[#1e2636]'
+                                : 'bg-white/95 border-slate-200'
+                            }`}
+                          >
+                            {/* Display Target Selector Buttons */}
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {SIZES_POSITION_TARGET_TABS.map((targetBtn) => {
+                                const isTargetActive = activeSizesTargetTab === targetBtn.id;
+                                return (
+                                  <button
+                                    key={targetBtn.id}
+                                    type="button"
+                                    onClick={() => setActiveSizesTargetTab(targetBtn.id)}
+                                    className={`glass-btn glass-btn-subtle px-3.5 py-1 text-[12px] font-medium cursor-pointer ${
+                                      isTargetActive ? 'glass-btn-cyan-active font-semibold' : ''
+                                    }`}
+                                  >
+                                    {targetBtn.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+
+                            {/* Very Tiny Live Preview Window */}
+                            <FullscreenPreviewCanvas
+                              targetTab={activeSizesTargetTab}
+                              prefs={prefs}
+                              elements={currentTargetMap}
+                              extras={currentExtras}
+                              activeListId={activeListId}
+                              hasUnappliedChanges={hasUnappliedChanges}
+                              isDark={isDark}
+                            />
                           </div>
 
                           {/* Element Layout Table */}
@@ -1348,7 +1472,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                               </span>
                                             </div>
                                           </td>
-                                          <td colSpan={4} className="py-1.5 px-1.5">
+                                          <td colSpan={7} className="py-1.5 px-1.5 pl-1.5">
                                             <div className="flex items-center gap-2.5">
                                               <input
                                                 type="range"
@@ -1361,8 +1485,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                                     spacing: parseInt(e.target.value, 10) || 0,
                                                   })
                                                 }
-                                                title="Space HH:MM:SS countdown digits across all displays"
-                                                className="flex-1 min-w-[90px] accent-cyan-500 cursor-pointer h-1.5"
+                                                title="Space HH:MM:SS countdown digits across all displays (live in preview window above)"
+                                                className="flex-1 min-w-[120px] accent-cyan-500 cursor-pointer h-1.5"
                                               />
                                               <NumericStepper
                                                 value={currentDigitSpacing}
@@ -1423,44 +1547,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                                   Reset
                                                 </button>
                                               )}
-                                            </div>
-                                          </td>
-                                          <td colSpan={3} className="py-1.5 pl-1.5">
-                                            <div className="flex items-center justify-between gap-2">
-                                              <div
-                                                className={`flex-1 h-[26px] px-2 rounded border flex items-center justify-center overflow-hidden ${
-                                                  isDark
-                                                    ? 'bg-black border-[#232f44] text-white'
-                                                    : 'bg-slate-900 border-slate-400 text-white'
-                                                }`}
-                                                title="Live HH:MM:SS spacing preview"
-                                              >
-                                                <span
-                                                  className="tabular-nums leading-none text-[17px] whitespace-nowrap"
-                                                  style={{
-                                                    fontFamily: resolveFontFamily(
-                                                      countdownRowCfg.font || 'Bebas Neue'
-                                                    ),
-                                                    ...resolveFontStyleCss(
-                                                      countdownRowCfg.fontStyle || 'Bold'
-                                                    ),
-                                                  }}
-                                                >
-                                                  {renderTimeWithColonOffset(
-                                                    '00:09:00',
-                                                    colonRowCfg.vert ?? 0,
-                                                    currentDigitSpacing,
-                                                    currentColonHoriz
-                                                  )}
-                                                </span>
-                                              </div>
-                                              <span
-                                                className={`text-[10px] whitespace-nowrap shrink-0 ${
-                                                  isDark ? 'text-neutral-400' : 'text-slate-500'
-                                                }`}
-                                              >
-                                                All displays
-                                              </span>
                                             </div>
                                           </td>
                                         </tr>
@@ -1918,21 +2004,51 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         <input
                           ref={listBgImageInputRef}
                           type="file"
-                          accept="image/*"
+                          accept="image/*,video/*,.mp4,.webm,.mov,.m4v,.ogv,.ogg"
                           className="hidden"
                           onChange={async (e) => {
                             const file = e.target.files?.[0];
                             const targetListId = pendingListBgTargetIdRef.current;
                             e.target.value = '';
                             if (!file || !targetListId) return;
-                            const dataUrl = await readAndOptimizeImageFile(file);
-                            if (!dataUrl) return;
-                            const nextListBgs = {
-                              ...(prefs.listBackgroundImages || {}),
-                              [targetListId]: {
+
+                            setBgMediaError(null);
+                            const isVideo = isVideoFileNameOrType(file.name, file.type);
+
+                            let nextEntry: ListBackgroundImageConfig | null = null;
+                            if (isVideo) {
+                              setUploadingBgListId(targetListId);
+                              try {
+                                const saved = await persistBackgroundVideoFile(file, targetListId);
+                                if (!saved.url) {
+                                  setBgMediaError(saved.error || 'Could not load video file.');
+                                  return;
+                                }
+                                nextEntry = {
+                                  dataUrl: saved.url,
+                                  fileName: file.name,
+                                  mediaType: 'video',
+                                  mimeType: saved.mimeType,
+                                };
+                              } finally {
+                                setUploadingBgListId((prev) =>
+                                  prev === targetListId ? null : prev
+                                );
+                              }
+                            } else {
+                              const dataUrl = await readAndOptimizeImageFile(file);
+                              if (!dataUrl) return;
+                              nextEntry = {
                                 dataUrl,
                                 fileName: file.name,
-                              },
+                                mediaType: 'image',
+                                mimeType: file.type || undefined,
+                              };
+                            }
+
+                            const nextListBgs = {
+                              ...(prefs.listBackgroundImages || {}),
+                              [targetListId]: nextEntry,
                             };
                             const baseTargets =
                               prefs.sizesAndPositionsByTarget || createDefaultSizesAndPositions();
@@ -2015,20 +2131,149 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           }}
                         />
 
-                        {/* 1. INDEPENDENT BACKGROUND IMAGE PER LIST */}
+                        {/* 1. INDEPENDENT BACKGROUND IMAGE OR VIDEO PER LIST */}
                         <div className="space-y-4">
                           <div className="space-y-2">
-                            <div className="flex items-center justify-between">
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
                               <h4 className={sectionHeadingCls}>
-                                BACKGROUND IMAGE PER LIST
+                                BACKGROUND IMAGE OR VIDEO PER LIST
                               </h4>
                               <span
                                 className={`text-[11px] ${
                                   isDark ? 'text-neutral-400' : 'text-slate-500'
                                 }`}
                               >
-                                Independent background for each Cue List (black when none)
+                                Independent image or looping video (.mp4, .webm, .mov) per Cue List
                               </span>
+                            </div>
+
+                            {bgMediaError && (
+                              <div className="text-[12px] text-red-400 bg-red-950/30 border border-red-800/40 rounded px-3 py-1.5">
+                                {bgMediaError}
+                              </div>
+                            )}
+
+                            {/* Custom Stage Backdrop Generator */}
+                            <div
+                              className={`rounded-xl border p-3 space-y-2 ${
+                                isDark
+                                  ? 'border-white/[0.08] bg-[#0e131d]/70'
+                                  : 'border-slate-200 bg-slate-50/90'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2 flex-wrap">
+                                <span className="text-[12px] font-medium">
+                                  Custom Stage Backdrop Generator
+                                </span>
+                                <span className={`text-[11px] ${isDark ? 'text-neutral-400' : 'text-slate-500'}`}>
+                                  Generates a dark 16:9 broadcast-safe SVG backdrop for any list
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <input
+                                  type="text"
+                                  value={backdropPrompt}
+                                  onChange={(e) => setBackdropPrompt(e.target.value)}
+                                  placeholder="e.g. Midnight indigo conference beams with subtle gold horizon"
+                                  className="glass-input flex-1 min-w-[200px] px-3 py-1.5 rounded-lg text-xs focus:outline-hidden"
+                                />
+                                <select
+                                  value={
+                                    availableLists.some((l) => l.id === backdropTargetListId)
+                                      ? backdropTargetListId
+                                      : currentActiveListId
+                                  }
+                                  onChange={(e) => setBackdropTargetListId(e.target.value)}
+                                  className="glass-input rounded-lg px-2.5 py-1.5 text-xs focus:outline-hidden cursor-pointer"
+                                >
+                                  {availableLists.map((l) => (
+                                    <option key={l.id} value={l.id}>
+                                      {l.name}
+                                    </option>
+                                  ))}
+                                </select>
+                                <button
+                                  type="button"
+                                  disabled={!backdropPrompt.trim() || isGeneratingBackdrop}
+                                  onClick={async () => {
+                                    const targetId = availableLists.some(
+                                      (l) => l.id === backdropTargetListId
+                                    )
+                                      ? backdropTargetListId
+                                      : currentActiveListId;
+                                    const targetList = availableLists.find((l) => l.id === targetId);
+                                    if (!targetId || !backdropPrompt.trim() || isGeneratingBackdrop) return;
+                                    setIsGeneratingBackdrop(true);
+                                    setBgMediaError(null);
+                                    try {
+                                      const res = await aiService.generateBackdrop(
+                                        backdropPrompt,
+                                        targetList?.name
+                                      );
+                                      const nextEntry: ListBackgroundImageConfig = {
+                                        dataUrl: res.dataUrl,
+                                        fileName: res.fileName,
+                                        mediaType: 'image',
+                                        mimeType: 'image/svg+xml',
+                                      };
+                                      const nextListBgs = {
+                                        ...(prefs.listBackgroundImages || {}),
+                                        [targetId]: nextEntry,
+                                      };
+                                      const baseTargets =
+                                        prefs.sizesAndPositionsByTarget ||
+                                        createDefaultSizesAndPositions();
+                                      const nextTargets = { ...baseTargets };
+                                      (
+                                        [
+                                          'fullscreen_ndi_preview',
+                                          'presenter_window',
+                                          'multitimer',
+                                          'web_display_lan',
+                                        ] as SizesPositionTargetTab[]
+                                      ).forEach((t) => {
+                                        nextTargets[t] = {
+                                          ...(nextTargets[t] || DEFAULT_TARGET_ELEMENTS_CONFIG),
+                                          background: {
+                                            ...(nextTargets[t]?.background ||
+                                              DEFAULT_TARGET_ELEMENTS_CONFIG.background),
+                                            visible: true,
+                                          },
+                                        };
+                                      });
+                                      stagePreferences({
+                                        ...prefs,
+                                        backgroundImageDataUrl: '',
+                                        backgroundImageFileName: '',
+                                        listBackgroundImages: nextListBgs,
+                                        sizesAndPositionsByTarget: nextTargets,
+                                      });
+                                      setBackdropPrompt('');
+                                    } catch (err) {
+                                      setBgMediaError(
+                                        err instanceof Error
+                                          ? err.message
+                                          : 'Could not generate stage backdrop.'
+                                      );
+                                    } finally {
+                                      setIsGeneratingBackdrop(false);
+                                    }
+                                  }}
+                                  className="glass-btn glass-btn-cyan-active px-3.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+                                >
+                                  {isGeneratingBackdrop ? (
+                                    <>
+                                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                      <span>Generating...</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Wand2 className="w-3.5 h-3.5" />
+                                      <span>Generate Backdrop</span>
+                                    </>
+                                  )}
+                                </button>
+                              </div>
                             </div>
 
                             <div
@@ -2043,6 +2288,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                 const hasListImage = Boolean(
                                   listBgEntry && listBgEntry.dataUrl && listBgEntry.dataUrl.trim()
                                 );
+                                const isListVideo = Boolean(
+                                  hasListImage &&
+                                    listBgEntry &&
+                                    isVideoMediaUrl(
+                                      listBgEntry.dataUrl,
+                                      listBgEntry.fileName,
+                                      listBgEntry.mediaType
+                                    )
+                                );
+                                const isUploadingRow = uploadingBgListId === list.id;
                                 const isCurrentActiveList = list.id === currentActiveListId;
 
                                 return (
@@ -2100,31 +2355,45 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                                       <button
                                         type="button"
+                                        disabled={isUploadingRow}
                                         onClick={() => {
                                           pendingListBgTargetIdRef.current = list.id;
                                           listBgImageInputRef.current?.click();
                                         }}
-                                        className={`px-3 py-1 rounded text-[12.5px] font-normal border transition-colors cursor-pointer ${
+                                        className={`px-3 py-1 rounded text-[12.5px] font-normal border transition-colors cursor-pointer disabled:opacity-60 ${
                                           isDark
                                             ? 'bg-[#121722] hover:bg-[#192130] border-[#2a364b] text-neutral-100'
                                             : 'bg-white hover:bg-slate-100 border-slate-300 text-slate-800 shadow-2xs'
                                         }`}
                                       >
-                                        Choose file...
+                                        {isUploadingRow ? 'Saving video...' : 'Choose file...'}
                                       </button>
 
                                       {hasListImage && listBgEntry && (
                                         <>
-                                          <img
-                                            src={listBgEntry.dataUrl}
-                                            alt={`${list.name} background`}
-                                            className={`h-7 w-12 object-cover rounded border ${
+                                          <div
+                                            title={
+                                              isListVideo
+                                                ? `${list.name} looping video background`
+                                                : `${list.name} background image`
+                                            }
+                                            className={`h-7 w-12 rounded border overflow-hidden relative bg-black shrink-0 ${
                                               isDark ? 'border-[#2a364b]' : 'border-slate-300'
                                             }`}
-                                          />
+                                          >
+                                            <BackgroundMedia
+                                              src={listBgEntry.dataUrl}
+                                              mediaType={listBgEntry.mediaType}
+                                              fileName={listBgEntry.fileName}
+                                              fit="cover"
+                                              opacity={100}
+                                              gpuLayer={false}
+                                              className="w-full h-full object-cover pointer-events-none"
+                                            />
+                                          </div>
                                           <button
                                             type="button"
-                                            title={`Remove background image for ${list.name} (revert to black)`}
+                                            title={`Remove background for ${list.name} (revert to black)`}
                                             onClick={() => {
                                               const nextListBgs = {
                                                 ...(prefs.listBackgroundImages || {}),
@@ -2710,9 +2979,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           onChange={(e) => updatePref('ndiSourceName', e.target.value)}
                           className={inputCls}
                         />
-                        <p className="text-[11px] text-neutral-400 mt-1">
+                        <p className={`text-[11px] mt-1 ${isDark ? 'text-neutral-400' : 'text-slate-600'}`}>
                           Each list tab automatically broadcasts under its own NDI source name:{' '}
-                          <span className="font-mono text-cyan-400">
+                          <span className={`font-mono ${isDark ? 'text-cyan-400' : 'text-cyan-700'}`}>
                             {availableLists
                               .map(
                                 (l) =>
@@ -2789,8 +3058,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     >
                       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
                         <div>
-                          <span className="text-neutral-500 block">Network NDI Name</span>
-                          <span className="font-mono font-semibold text-cyan-400">
+                          <span className={`block ${isDark ? 'text-neutral-500' : 'text-slate-500'}`}>Network NDI Name</span>
+                          <span className={`font-mono font-semibold ${isDark ? 'text-cyan-400' : 'text-cyan-700'}`}>
                             {(() => {
                               const currentTabSourceName = formatListNdiSourceName(
                                 currentActiveListObj?.name || 'List 1',
@@ -2803,7 +3072,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           </span>
                         </div>
                         <div>
-                          <span className="text-neutral-500 block">Resolution & FPS</span>
+                          <span className={`block ${isDark ? 'text-neutral-500' : 'text-slate-500'}`}>Resolution & FPS</span>
                           <span className="font-mono font-semibold">
                             {ndiStatus.active
                               ? `${ndiStatus.width}x${ndiStatus.height} @ ${ndiStatus.frameRate}fps`
@@ -2811,7 +3080,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           </span>
                         </div>
                         <div>
-                          <span className="text-neutral-500 block">Alpha Keyer</span>
+                          <span className={`block ${isDark ? 'text-neutral-500' : 'text-slate-500'}`}>Alpha Keyer</span>
                           <span className="font-mono font-semibold">
                             {(ndiStatus.active ? ndiStatus.alphaChannel : prefs.ndiAlphaChannel)
                               ? 'RGBA (Transparent)'
@@ -2819,7 +3088,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           </span>
                         </div>
                         <div>
-                          <span className="text-neutral-500 block">NDI Groups</span>
+                          <span className={`block ${isDark ? 'text-neutral-500' : 'text-slate-500'}`}>NDI Groups</span>
                           <span className="font-mono font-semibold">
                             {(ndiStatus.active ? ndiStatus.useCustomGroups : prefs.ndiUseCustomGroups)
                               ? (ndiStatus.active ? ndiStatus.customGroups : prefs.ndiCustomGroups) || 'Public'
@@ -2835,7 +3104,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         }`}
                       >
                         <div className="flex items-center justify-between gap-2 flex-wrap">
-                          <span className="font-semibold text-neutral-400 uppercase tracking-wider text-[10px]">
+                          <span className={`font-semibold uppercase tracking-wider text-[10px] ${
+                            isDark ? 'text-neutral-400' : 'text-slate-600'
+                          }`}>
                             Per-List Independent NDI Outputs ({availableLists.length})
                           </span>
                           <div className="flex items-center gap-1.5">
@@ -2892,12 +3163,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                   <div className="flex items-center gap-2 min-w-0">
                                     <span
                                       className={`w-2 h-2 rounded-full shrink-0 ${
-                                        isListLive ? 'bg-emerald-400 animate-pulse' : 'bg-neutral-500/50'
+                                        isListLive
+                                          ? isDark ? 'bg-emerald-400 animate-pulse' : 'bg-emerald-600 animate-pulse'
+                                          : 'bg-neutral-500/50'
                                       }`}
                                     />
                                     <span className="font-mono font-semibold truncate">{listSource}</span>
                                     {ndiStatus.multiActive && !isExplicitOn && (
-                                      <span className="text-[9px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">
+                                      <span className={`text-[9px] uppercase tracking-wider px-1.5 py-0.5 rounded ${
+                                        isDark ? 'bg-emerald-500/20 text-emerald-300' : 'bg-emerald-100 text-emerald-800'
+                                      }`}>
                                         via Multi
                                       </span>
                                     )}
@@ -2910,7 +3185,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                       className="glass-btn glass-btn-subtle px-2 py-0.5 text-[10px] font-medium flex items-center gap-1 cursor-pointer"
                                     >
                                       {copiedNdiKey === `browser:${list.id}` ? (
-                                        <Check className="w-3 h-3 text-emerald-400" />
+                                        <Check className={`w-3 h-3 ${isDark ? 'text-emerald-400' : 'text-emerald-600'}`} />
                                       ) : (
                                         <Copy className="w-3 h-3 opacity-75" />
                                       )}
@@ -3004,9 +3279,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             <ol className="list-decimal list-inside space-y-0.5 font-mono text-[10.5px]">
                               <li>
                                 Install the free official <strong>NDI 6 Runtime</strong> on this Windows PC:{' '}
-                                <span className="text-cyan-400 select-all">http://ndi.link/NDIRedistV6</span>{' '}
+                                <span className={`select-all font-semibold ${isDark ? 'text-cyan-400' : 'text-cyan-700'}`}>http://ndi.link/NDIRedistV6</span>{' '}
                                 (or install <strong>NDI Tools</strong> from{' '}
-                                <span className="text-cyan-400 select-all">https://ndi.video/tools/</span>)
+                                <span className={`select-all font-semibold ${isDark ? 'text-cyan-400' : 'text-cyan-700'}`}>https://ndi.video/tools/</span>)
                               </li>
                               <li>
                                 Ensure your Windows network is set to <strong>Private Network</strong> and allow{' '}
@@ -3022,20 +3297,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           isDark ? 'border-[#1a2232]' : 'border-slate-200'
                         }`}
                       >
-                        <div className="text-[11px] text-neutral-400">
+                        <div className={`text-[11px] ${isDark ? 'text-neutral-400' : 'text-slate-600'}`}>
                           Click the <strong>NDI</strong> or <strong>NDI Multi</strong> button on the bottom bar (or the button above) to broadcast directly over the network without opening a popup display window. Direct network stream URLs:
                         </div>
                         <div className="grid grid-cols-1 gap-1.5 text-[11px] font-mono">
-                          <div className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-black/25">
-                            <span className="text-cyan-400 truncate select-all">
+                          <div className={`flex items-center justify-between gap-2 px-2 py-1 rounded ${
+                            isDark ? 'bg-black/25' : 'bg-slate-200/80 border border-slate-300/70'
+                          }`}>
+                            <span className={`truncate select-all ${isDark ? 'text-cyan-400' : 'text-cyan-800 font-medium'}`}>
                               MJPEG Video Stream:{' '}
                               {ndiStatus.ips && ndiStatus.ips.length > 0
                                 ? `http://${ndiStatus.ips[0]}:${ndiStatus.port || 3000}/api/lan/ndi/mjpeg`
                                 : `${typeof window !== 'undefined' ? window.location.origin : ''}/api/lan/ndi/mjpeg`}
                             </span>
                           </div>
-                          <div className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-black/25">
-                            <span className="text-emerald-400 truncate select-all">
+                          <div className={`flex items-center justify-between gap-2 px-2 py-1 rounded ${
+                            isDark ? 'bg-black/25' : 'bg-slate-200/80 border border-slate-300/70'
+                          }`}>
+                            <span className={`truncate select-all ${isDark ? 'text-emerald-400' : 'text-emerald-800 font-medium'}`}>
                               Clean Alpha NDI Feed:{' '}
                               {ndiStatus.ips && ndiStatus.ips.length > 0
                                 ? `http://${ndiStatus.ips[0]}:${ndiStatus.port || 3000}/?display=ndi`
@@ -3127,7 +3406,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             />
                           </div>
                           {updateInfo.bytesPerSecond ? (
-                            <div className="text-[11px] font-mono text-neutral-400">
+                            <div className={`text-[11px] font-mono ${isDark ? 'text-neutral-400' : 'text-slate-600'}`}>
                               {(updateInfo.bytesPerSecond / (1024 * 1024)).toFixed(2)} MB/s
                             </div>
                           ) : null}
@@ -3199,6 +3478,217 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               </div>
             )}
+
+            {/* =================================================================
+                SIDEBAR SECTION: FEEDBACK & GITHUB ISSUES
+               ================================================================= */}
+            {activeSection === 'feedback' && (() => {
+              const GITHUB_REPO_ISSUES_URL = 'https://github.com/bigjoetechai/ProTimer-App/issues';
+              const buildIssueBody = () => {
+                const lines: string[] = [
+                  `**Type:** ${feedbackCategory}`,
+                  '',
+                  '### Description',
+                  feedbackMessage.trim() || '(Describe the issue or feedback here)',
+                ];
+                if (includeEnvInfo) {
+                  const runtimeMode =
+                    typeof window !== 'undefined' && window.electronAPI?.isElectron
+                      ? 'Desktop (Electron)'
+                      : 'Web / Browser';
+                  const platformStr =
+                    typeof navigator !== 'undefined' ? navigator.platform || navigator.userAgent : 'Unknown';
+                  lines.push(
+                    '',
+                    '### Environment',
+                    `- **App Version:** ProTimer ${APP_VERSION_TAG}`,
+                    `- **Mode:** ${runtimeMode}`,
+                    `- **Platform:** ${platformStr}`
+                  );
+                }
+                return lines.join('\n');
+              };
+
+              const handleSubmitToGitHub = async (e: React.FormEvent) => {
+                e.preventDefault();
+                const trimmedTitle = feedbackTitle.trim();
+                const trimmedMsg = feedbackMessage.trim();
+                if (!trimmedTitle && !trimmedMsg) {
+                  setFeedbackStatus('Please enter a title or message before submitting.');
+                  return;
+                }
+                const fullTitle = `[${feedbackCategory}] ${trimmedTitle || trimmedMsg.slice(0, 60)}`;
+                const body = buildIssueBody();
+                const issueUrl = `${GITHUB_REPO_ISSUES_URL}/new?title=${encodeURIComponent(
+                  fullTitle
+                )}&body=${encodeURIComponent(body)}`;
+                const opened = await updateService.openExternalReleaseLink(issueUrl);
+                if (opened) {
+                  setFeedbackStatus(
+                    'Opened GitHub Issues in your browser with your report pre-filled. Click "Create" on GitHub to submit and follow up.'
+                  );
+                } else {
+                  setFeedbackStatus(
+                    'Could not open browser automatically. Use "Copy Report" and visit GitHub Issues directly.'
+                  );
+                }
+              };
+
+              const handleCopyFeedback = () => {
+                const fullTitle = `[${feedbackCategory}] ${feedbackTitle.trim() || 'ProTimer Feedback'}`;
+                const formatted = `${fullTitle}\n\n${buildIssueBody()}`;
+                if (typeof navigator !== 'undefined' && navigator.clipboard) {
+                  navigator.clipboard.writeText(formatted).catch(() => {});
+                }
+                setFeedbackStatus('Feedback report copied to clipboard.');
+              };
+
+              return (
+                <div className="flex-1 p-3 overflow-y-auto">
+                  <div className={`min-h-full border rounded-xs p-5 space-y-5 ${contentCardCls}`}>
+                    <div className="flex items-start justify-between gap-3 flex-wrap">
+                      <div>
+                        <h3 className={sectionHeadingCls}>FEEDBACK &amp; ISSUE TRACKER</h3>
+                        <p className={`text-[12px] mt-1 ${isDark ? 'text-neutral-400' : 'text-slate-600'}`}>
+                          Submit a bug report or feature feedback directly to GitHub Issues so you can track fixes and follow up.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => updateService.openExternalReleaseLink(GITHUB_REPO_ISSUES_URL)}
+                        className="glass-btn glass-btn-subtle px-3.5 py-1.5 text-[11.5px] font-semibold flex items-center gap-1.5 cursor-pointer shrink-0"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5 text-cyan-400" />
+                        <span>View GitHub Issues</span>
+                      </button>
+                    </div>
+
+                    <form onSubmit={handleSubmitToGitHub} className="space-y-3.5">
+                      <div className="space-y-1.5">
+                        <label className={`block text-[11.5px] font-medium ${isDark ? 'text-neutral-300' : 'text-slate-700'}`}>
+                          Category
+                        </label>
+                        <div className="flex flex-wrap gap-1.5">
+                          {(
+                            [
+                              'Bug Report',
+                              'Display / Freeze Issue',
+                              'Feature Request',
+                              'General Feedback',
+                            ] as const
+                          ).map((cat) => {
+                            const selected = feedbackCategory === cat;
+                            return (
+                              <button
+                                key={cat}
+                                type="button"
+                                onClick={() => setFeedbackCategory(cat)}
+                                className={`px-3 py-1 rounded-full text-[11.5px] font-medium transition-all cursor-pointer ${
+                                  selected
+                                    ? 'glass-btn glass-btn-cyan-active glass-btn-subtle'
+                                    : 'glass-btn glass-btn-subtle'
+                                }`}
+                              >
+                                {cat}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label className={`block text-[11.5px] font-medium ${isDark ? 'text-neutral-300' : 'text-slate-700'}`}>
+                          Summary / Title
+                        </label>
+                        <input
+                          type="text"
+                          value={feedbackTitle}
+                          onChange={(e) => {
+                            setFeedbackTitle(e.target.value);
+                            if (feedbackStatus) setFeedbackStatus(null);
+                          }}
+                          placeholder="e.g. Display freezes after 40 minutes on Windows 11"
+                          className={inputCls}
+                        />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label className={`block text-[11.5px] font-medium ${isDark ? 'text-neutral-300' : 'text-slate-700'}`}>
+                          Feedback / Issue Details
+                        </label>
+                        <textarea
+                          rows={4}
+                          value={feedbackMessage}
+                          onChange={(e) => {
+                            setFeedbackMessage(e.target.value);
+                            if (feedbackStatus) setFeedbackStatus(null);
+                          }}
+                          placeholder="Describe what happened, steps to reproduce, or what improvement you need..."
+                          className={`${inputCls} resize-y min-h-[88px] leading-relaxed`}
+                        />
+                      </div>
+
+                      <PrefCheckbox
+                        isDark={isDark}
+                        checked={includeEnvInfo}
+                        onChange={setIncludeEnvInfo}
+                        label={`Include app version (${APP_VERSION_TAG}) and system info automatically`}
+                      />
+
+                      {feedbackStatus && (
+                        <div
+                          className={`px-3 py-2 rounded-xl text-[11.5px] border ${
+                            isDark
+                              ? 'bg-cyan-950/35 border-cyan-500/30 text-cyan-200'
+                              : 'bg-cyan-50 border-cyan-300 text-cyan-900'
+                          }`}
+                        >
+                          {feedbackStatus}
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={handleCopyFeedback}
+                          className="glass-btn glass-btn-subtle px-3.5 py-1.5 text-[11.5px] font-medium flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                          <span>Copy Report</span>
+                        </button>
+
+                        <button
+                          type="submit"
+                          className="glass-btn glass-btn-cyan-active px-4 py-1.5 text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Send className="w-3.5 h-3.5" />
+                          <span>Submit to GitHub Issues</span>
+                          <ExternalLink className="w-3 h-3 opacity-80" />
+                        </button>
+                      </div>
+                    </form>
+
+                    <div
+                      className={`pt-2 border-t text-[11px] font-mono flex items-center justify-between gap-2 flex-wrap ${
+                        isDark ? 'border-white/[0.08] text-neutral-400' : 'border-slate-200 text-slate-600'
+                      }`}
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <MessageSquarePlus className="w-3.5 h-3.5 text-cyan-400" />
+                        <span>github.com/bigjoetechai/ProTimer-App/issues</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => updateService.openExternalReleaseLink(GITHUB_REPO_ISSUES_URL)}
+                        className="text-cyan-400 hover:underline cursor-pointer"
+                      >
+                        Open Issue Tracker →
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
 
             {/* =================================================================
                 SHARED TAB FOOTER BAR WITH "APPLY" BUTTON (ALL PREFERENCES TABS)

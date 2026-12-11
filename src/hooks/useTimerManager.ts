@@ -124,6 +124,13 @@ export function useTimerManager() {
     ) => timerManagerService.saveListAsTemplate(listId, options),
     loadTemplate: (template: ListTemplate, mode?: TemplateLoadMode) =>
       timerManagerService.loadTemplate(template, mode),
+    importGeneratedRundown: (
+      cues: Parameters<typeof timerManagerService.importGeneratedRundown>[0],
+      options: Parameters<typeof timerManagerService.importGeneratedRundown>[1]
+    ) => timerManagerService.importGeneratedRundown(cues, options),
+    applyScheduleAdjustments: (
+      adjustments: Parameters<typeof timerManagerService.applyScheduleAdjustments>[0]
+    ) => timerManagerService.applyScheduleAdjustments(adjustments),
     deleteList: (listId: string) => timerManagerService.deleteList(listId),
     duplicateList: (listId: string) => timerManagerService.duplicateList(listId),
     reorderLists: (src: number, dest: number) => timerManagerService.reorderLists(src, dest),

@@ -203,11 +203,15 @@ jobs:
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
 
-      - name: Verify Generated macOS Files & Auto-Update Metadata
+      - name: Verify Generated macOS Files, Signatures & Auto-Update Metadata
         shell: bash
         run: |
           VER="${{ needs.prepare.outputs.version }}"
           ls -lh release/
+          for app_bundle in release/mac*/ProTimer.app; do
+            echo "Verifying code signature for ${app_bundle}..."
+            codesign --verify --deep --strict --verbose=2 "${app_bundle}"
+          done
           test -f "release/ProTimer-v${VER}-Mac-arm64.dmg"
           test -f "release/ProTimer-v${VER}-Mac-arm64.zip"
           test -f "release/ProTimer-v${VER}-Mac-x64.dmg"

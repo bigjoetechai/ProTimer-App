@@ -12,3 +12,4 @@ export * from './KeyboardShortcutsModal';
 export * from './SaveListAsTemplateModal';
 export * from './ErrorBoundary';
 export * from './RemoteShareModal';
+export * from './AiAssistantModal';

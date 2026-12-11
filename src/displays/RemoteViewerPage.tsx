@@ -77,6 +77,7 @@ export const RemoteViewerPage: React.FC<RemoteViewerPageProps> = ({ roomId }) =>
   const [retryCounter, setRetryCounter] = useState(0);
 
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [clockOffsetMs, setClockOffsetMs] = useState<number>(0);
   const [layout, setLayout] = useState<ViewerLayout>('split');
   const [searchQuery, setSearchQuery] = useState('');
   const [isDark, setIsDark] = useState(true);
@@ -84,15 +85,18 @@ export const RemoteViewerPage: React.FC<RemoteViewerPageProps> = ({ roomId }) =>
 
   const activeCueRowRef = useRef<HTMLTableRowElement | null>(null);
 
-  // Subscribe to Firestore real-time updates for this room & its schedule cues
+  // Subscribe to real-time Cloud Run SSE updates for this room & its schedule cues
   useEffect(() => {
     setLoading(true);
     setErrorState(null);
 
     const unsubscribe = cloudLiveService.subscribeToLiveRoom(roomId, {
-      onRoom: (nextRoom) => {
+      onRoom: (nextRoom, meta) => {
         setRoom(nextRoom);
         setLoading(false);
+        if (meta && typeof meta.clockOffsetMs === 'number') {
+          setClockOffsetMs(meta.clockOffsetMs);
+        }
         if (nextRoom && nextRoom.isLive) {
           setErrorState(null);
         }
@@ -147,8 +151,8 @@ export const RemoteViewerPage: React.FC<RemoteViewerPageProps> = ({ roomId }) =>
 
   const computed = useMemo(() => {
     if (!room) return null;
-    return computeLiveDisplaySeconds(room, nowMs);
-  }, [room, nowMs]);
+    return computeLiveDisplaySeconds(room, nowMs + clockOffsetMs);
+  }, [room, nowMs, clockOffsetMs]);
 
   const nowDate = useMemo(() => new Date(nowMs), [nowMs]);
   const wallClockStr = formatWallClock(nowDate);

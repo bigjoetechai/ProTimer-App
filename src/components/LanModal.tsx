@@ -19,6 +19,7 @@ import {
   Smartphone,
   Monitor,
 } from 'lucide-react';
+import { useTheme } from '../hooks';
 
 interface NetworkInterfaceInfo {
   name: string;
@@ -91,6 +92,7 @@ export const LanModal: React.FC<LanModalProps> = ({
   activeListName = 'List 1',
   mode = 'lan_control',
 }) => {
+  const { isDark } = useTheme();
   const [controlTab, setControlTab] = useState<'mobile' | 'desktop'>('mobile');
   const [lanInfo, setLanInfo] = useState<LanInfoResponse | null>(null);
   const [selectedIp, setSelectedIp] = useState<string>('');
@@ -286,16 +288,18 @@ export const LanModal: React.FC<LanModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="glass-card w-[500px] max-w-[96vw] rounded-[28px] p-5 text-neutral-100"
+        className={`glass-card w-[500px] max-w-[96vw] rounded-[28px] p-5 ${
+          isDark ? 'text-neutral-100' : 'text-slate-900'
+        }`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* 1. HEADER ROW: "LAN Control" on left, Active List Name (e.g. "List 2") on right */}
         <div className="flex items-center justify-between mb-3.5">
-          <span className="text-[15px] font-bold tracking-tight text-white">
+          <span className={`text-[15px] font-bold tracking-tight ${isDark ? 'text-white' : 'text-slate-950'}`}>
             {mode === 'lan_display' ? 'LAN Display' : 'LAN Control'}
           </span>
           <div className="flex items-center gap-2.5">
-            <span className="text-[13px] text-neutral-400 font-normal">
+            <span className={`text-[13px] font-normal ${isDark ? 'text-neutral-400' : 'text-slate-600'}`}>
               {activeListName}
             </span>
             <button
@@ -321,7 +325,9 @@ export const LanModal: React.FC<LanModalProps> = ({
               className={`flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-full text-[12.5px] font-semibold transition-all cursor-pointer ${
                 controlTab === 'mobile'
                   ? 'glass-btn glass-btn-cyan-active glass-btn-subtle'
-                  : 'text-neutral-400 hover:text-neutral-100'
+                  : isDark
+                  ? 'text-neutral-400 hover:text-neutral-100'
+                  : 'text-slate-600 hover:text-slate-950'
               }`}
             >
               <Smartphone className="w-3.5 h-3.5" />
@@ -336,7 +342,9 @@ export const LanModal: React.FC<LanModalProps> = ({
               className={`flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-full text-[12.5px] font-semibold transition-all cursor-pointer ${
                 controlTab === 'desktop'
                   ? 'glass-btn glass-btn-cyan-active glass-btn-subtle'
-                  : 'text-neutral-400 hover:text-neutral-100'
+                  : isDark
+                  ? 'text-neutral-400 hover:text-neutral-100'
+                  : 'text-slate-600 hover:text-slate-950'
               }`}
             >
               <Monitor className="w-3.5 h-3.5" />
@@ -354,7 +362,9 @@ export const LanModal: React.FC<LanModalProps> = ({
               readOnly
               value={activeUrl}
               onClick={(e) => (e.target as HTMLInputElement).select()}
-              className="glass-input w-full border-[1.5px] border-cyan-500/70 focus:border-cyan-400 rounded-full px-3.5 py-1.5 text-[12px] font-mono text-white selection:bg-[#0369a1] selection:text-white focus:outline-hidden cursor-text"
+              className={`glass-input w-full border-[1.5px] border-cyan-500/70 focus:border-cyan-500 rounded-full px-3.5 py-1.5 text-[12px] font-mono selection:bg-[#0369a1] selection:text-white focus:outline-hidden cursor-text ${
+                isDark ? 'text-white' : 'text-slate-950'
+              }`}
             />
           </div>
           <button
@@ -366,7 +376,7 @@ export const LanModal: React.FC<LanModalProps> = ({
           >
             {copiedUrl ? (
               <>
-                <Check className="w-3.5 h-3.5 text-emerald-200" />
+                <Check className="w-3.5 h-3.5 text-emerald-100" />
                 <span>Copied</span>
               </>
             ) : (
@@ -381,7 +391,7 @@ export const LanModal: React.FC<LanModalProps> = ({
             <div
               onClick={() => setIsQrEnlarged(false)}
               title="Click to shrink QR code"
-              className="bg-white p-4 rounded-xl shadow-lg cursor-pointer relative group transition-transform"
+              className="bg-white p-4 rounded-xl shadow-lg cursor-pointer relative group transition-transform border border-slate-200"
             >
               <QRCodeSVG
                 value={activeUrl}
@@ -395,14 +405,22 @@ export const LanModal: React.FC<LanModalProps> = ({
                 <span>Shrink</span>
               </div>
             </div>
-            <p className="text-xs text-neutral-400 text-center">
+            <p className={`text-xs text-center ${isDark ? 'text-neutral-400' : 'text-slate-600'}`}>
               {isDesktopControlTab ? (
                 <>
-                  Scan or copy link to open the <strong className="text-white">Desktop Console ({activeListName})</strong>. Click the QR code to return.
+                  Scan or copy link to open the{' '}
+                  <strong className={isDark ? 'text-white' : 'text-slate-950'}>
+                    Desktop Console ({activeListName})
+                  </strong>
+                  . Click the QR code to return.
                 </>
               ) : (
                 <>
-                  Scan to open <strong className="text-white">{activeListName}</strong> on your phone or tablet. Click the QR code to return.
+                  Scan to open{' '}
+                  <strong className={isDark ? 'text-white' : 'text-slate-950'}>
+                    {activeListName}
+                  </strong>{' '}
+                  on your phone or tablet. Click the QR code to return.
                 </>
               )}
             </p>
@@ -413,7 +431,7 @@ export const LanModal: React.FC<LanModalProps> = ({
             <div
               onClick={() => setIsQrEnlarged(true)}
               title="Click the code to enlarge it"
-              className="bg-white p-2.5 rounded-xl shadow-md shrink-0 cursor-pointer relative group hover:ring-2 hover:ring-[#0284c7] transition-all"
+              className="bg-white p-2.5 rounded-xl shadow-md shrink-0 cursor-pointer relative group hover:ring-2 hover:ring-[#0284c7] transition-all border border-slate-200"
             >
               <QRCodeSVG
                 value={activeUrl}
@@ -432,11 +450,11 @@ export const LanModal: React.FC<LanModalProps> = ({
             <div className="flex-1 min-w-0 space-y-2.5 text-[13px] leading-snug">
               {isDesktopControlTab ? (
                 <>
-                  <p className="text-neutral-200">
+                  <p className={isDark ? 'text-neutral-200' : 'text-slate-800'}>
                     Open this link on a desktop or laptop browser on your network for the full ProTimer operator console.
                   </p>
 
-                  <div className="text-neutral-400">
+                  <div className={isDark ? 'text-neutral-400' : 'text-slate-600'}>
                     <span>
                       Works for computers on the same network as this computer (
                       {matchedInterface.name}, {matchedInterface.address}).
@@ -446,7 +464,11 @@ export const LanModal: React.FC<LanModalProps> = ({
                         <select
                           value={selectedIp}
                           onChange={(e) => setSelectedIp(e.target.value)}
-                          className="bg-[#1e1e1e] border border-[#3a3a3a] rounded px-1.5 py-0.5 text-[11px] text-neutral-200 focus:outline-hidden focus:border-[#0284c7]"
+                          className={`border rounded px-1.5 py-0.5 text-[11px] focus:outline-hidden focus:border-[#0284c7] ${
+                            isDark
+                              ? 'bg-[#1e1e1e] border-[#3a3a3a] text-neutral-200'
+                              : 'bg-white border-slate-300 text-slate-900'
+                          }`}
                         >
                           {(lanInfo.interfaces || lanInfo.ips.map((ip) => ({ name: 'LAN', address: ip }))).map(
                             (iface) => (
@@ -460,21 +482,21 @@ export const LanModal: React.FC<LanModalProps> = ({
                     )}
                   </div>
 
-                  <p className="text-[11.5px] text-neutral-400">
+                  <p className={`text-[11.5px] ${isDark ? 'text-neutral-400' : 'text-slate-600'}`}>
                     Includes full cue list table, transport &amp; duration controls, speed %, stage messaging, history logs, and display routing.
                   </p>
 
-                  <p className="font-bold text-white">
+                  <p className={`font-bold ${isDark ? 'text-white' : 'text-slate-950'}`}>
                     {desktopControlPagesCount} desktop control {desktopControlPagesCount === 1 ? 'page' : 'pages'} on this list.
                   </p>
                 </>
               ) : (
                 <>
-                  <p className="text-neutral-200">
+                  <p className={isDark ? 'text-neutral-200' : 'text-slate-800'}>
                     Scan with a phone or tablet, or click the code to enlarge it.
                   </p>
 
-                  <div className="text-neutral-400">
+                  <div className={isDark ? 'text-neutral-400' : 'text-slate-600'}>
                     <span>
                       Works for devices on the same network as this computer (
                       {matchedInterface.name}, {matchedInterface.address}).
@@ -484,7 +506,11 @@ export const LanModal: React.FC<LanModalProps> = ({
                         <select
                           value={selectedIp}
                           onChange={(e) => setSelectedIp(e.target.value)}
-                          className="bg-[#1e1e1e] border border-[#3a3a3a] rounded px-1.5 py-0.5 text-[11px] text-neutral-200 focus:outline-hidden focus:border-[#0284c7]"
+                          className={`border rounded px-1.5 py-0.5 text-[11px] focus:outline-hidden focus:border-[#0284c7] ${
+                            isDark
+                              ? 'bg-[#1e1e1e] border-[#3a3a3a] text-neutral-200'
+                              : 'bg-white border-slate-300 text-slate-900'
+                          }`}
                         >
                           {(lanInfo.interfaces || lanInfo.ips.map((ip) => ({ name: 'LAN', address: ip }))).map(
                             (iface) => (
@@ -498,7 +524,7 @@ export const LanModal: React.FC<LanModalProps> = ({
                     )}
                   </div>
 
-                  <p className="font-bold text-white">
+                  <p className={`font-bold ${isDark ? 'text-white' : 'text-slate-950'}`}>
                     {mobileControlPagesCount} control {mobileControlPagesCount === 1 ? 'page' : 'pages'} on this list.
                   </p>
                 </>
@@ -506,11 +532,15 @@ export const LanModal: React.FC<LanModalProps> = ({
 
               {/* Security Notice matching screenshot + Access PIN Security Controls */}
               {pinRequired ? (
-                <p className="text-[#f59e0b] text-[12.5px]">
-                  Protected by Access PIN <span className="font-mono font-bold text-amber-300">{pinInput}</span> for {activeListName}.
+                <p className={`text-[12.5px] font-medium ${isDark ? 'text-[#f59e0b]' : 'text-amber-800'}`}>
+                  Protected by Access PIN{' '}
+                  <span className={`font-mono font-bold ${isDark ? 'text-amber-300' : 'text-amber-950'}`}>
+                    {pinInput}
+                  </span>{' '}
+                  for {activeListName}.
                 </p>
               ) : (
-                <p className="text-[#f59e0b] text-[13px]">
+                <p className={`text-[13px] font-medium ${isDark ? 'text-[#f59e0b]' : 'text-amber-800'}`}>
                   Anyone with this link can control the show.
                 </p>
               )}
@@ -518,28 +548,36 @@ export const LanModal: React.FC<LanModalProps> = ({
               {/* Per-List Access PIN Security Controls */}
               <div className="glass-subcard rounded-2xl p-2.5 space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
-                  <label className="flex items-center gap-1.5 text-[11.5px] font-medium text-neutral-200 cursor-pointer">
+                  <label
+                    className={`flex items-center gap-1.5 text-[11.5px] font-medium cursor-pointer ${
+                      isDark ? 'text-neutral-200' : 'text-slate-800'
+                    }`}
+                  >
                     <input
                       type="checkbox"
                       checked={pinRequired}
                       onChange={(e) => updateListPinConfig(pinInput, e.target.checked)}
-                      className="rounded border-neutral-600 bg-neutral-800 text-[#0284c7] focus:ring-0 cursor-pointer"
+                      className={`rounded text-[#0284c7] focus:ring-0 cursor-pointer ${
+                        isDark ? 'border-neutral-600 bg-neutral-800' : 'border-slate-400 bg-white'
+                      }`}
                     />
                     {pinRequired ? (
-                      <Lock className="w-3 h-3 text-amber-400 shrink-0" />
+                      <Lock className={`w-3 h-3 shrink-0 ${isDark ? 'text-amber-400' : 'text-amber-700'}`} />
                     ) : (
-                      <Unlock className="w-3 h-3 text-neutral-400 shrink-0" />
+                      <Unlock className={`w-3 h-3 shrink-0 ${isDark ? 'text-neutral-400' : 'text-slate-500'}`} />
                     )}
                     <span>Access PIN Security ({activeListName})</span>
                   </label>
                   {pinSavedToast && (
-                    <span className="text-[10px] text-emerald-400 font-medium">Saved</span>
+                    <span className={`text-[10px] font-medium ${isDark ? 'text-emerald-400' : 'text-emerald-700'}`}>
+                      Saved
+                    </span>
                   )}
                 </div>
 
                 {pinRequired && (
                   <div className="flex items-center gap-1.5 pt-0.5">
-                    <span className="text-[11px] text-neutral-400">PIN:</span>
+                    <span className={`text-[11px] ${isDark ? 'text-neutral-400' : 'text-slate-600'}`}>PIN:</span>
                     <input
                       type="text"
                       maxLength={6}
@@ -555,7 +593,9 @@ export const LanModal: React.FC<LanModalProps> = ({
                         }
                       }}
                       placeholder="1234"
-                      className="glass-input w-20 rounded-full px-2.5 py-0.5 text-[12px] font-mono font-bold tracking-widest text-amber-300 text-center focus:outline-hidden focus:border-cyan-400"
+                      className={`glass-input w-20 rounded-full px-2.5 py-0.5 text-[12px] font-mono font-bold tracking-widest text-center focus:outline-hidden focus:border-cyan-400 ${
+                        isDark ? 'text-amber-300' : 'text-amber-800'
+                      }`}
                     />
                     <button
                       type="button"

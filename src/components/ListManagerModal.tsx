@@ -306,15 +306,19 @@ export const ListManagerModal: React.FC<ListManagerModalProps> = ({
 
         {/* Global Live Running Timers Banner */}
         {runningTimers.length > 0 && (
-          <div className="px-5 py-2 bg-emerald-950/40 border-b border-emerald-500/25 flex items-center justify-between text-xs text-emerald-300">
+          <div className={`px-5 py-2 border-b flex items-center justify-between text-xs ${
+            isDark
+              ? 'bg-emerald-950/40 border-emerald-500/25 text-emerald-300'
+              : 'bg-emerald-50 border-emerald-300 text-emerald-800'
+          }`}>
             <div className="flex items-center gap-2">
-              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
+              <span className={`w-2 h-2 rounded-full animate-ping ${isDark ? 'bg-emerald-400' : 'bg-emerald-600'}`} />
               <span className="font-semibold">{runningTimers.length} timer{runningTimers.length > 1 ? 's' : ''} currently ticking:</span>
-              <span className="text-emerald-200/90 truncate max-w-md">
+              <span className={`truncate max-w-md ${isDark ? 'text-emerald-200/90' : 'text-emerald-900'}`}>
                 {runningTimers.map(r => `"${r.timer.name}" in [${r.list.name}]`).join(', ')}
               </span>
             </div>
-            <span className="text-[10px] text-emerald-400/80 font-mono">Independent tickers active</span>
+            <span className={`text-[10px] font-mono ${isDark ? 'text-emerald-400/80' : 'text-emerald-700'}`}>Independent tickers active</span>
           </div>
         )}
 
@@ -372,7 +376,7 @@ export const ListManagerModal: React.FC<ListManagerModalProps> = ({
                     title="Export All Lists Backup"
                     className="glass-btn glass-btn-subtle px-3.5 py-1.5 text-xs flex items-center gap-1.5 cursor-pointer"
                   >
-                    <Download className="w-3.5 h-3.5 text-cyan-400" />
+                    <Download className={`w-3.5 h-3.5 ${isDark ? 'text-cyan-400' : 'text-cyan-700'}`} />
                     <span>Backup All Lists</span>
                   </button>
                 </div>
@@ -394,14 +398,18 @@ export const ListManagerModal: React.FC<ListManagerModalProps> = ({
                   <div className="glass-subcard p-3.5 rounded-2xl space-y-2.5">
                     <div className="flex items-center justify-between gap-2 flex-wrap">
                       <div className="flex items-center gap-2">
-                        <FolderInput className="w-4 h-4 text-cyan-400" />
+                        <FolderInput className={`w-4 h-4 ${isDark ? 'text-cyan-400' : 'text-cyan-700'}`} />
                         <span className={`text-xs font-semibold ${isDark ? 'text-white' : 'text-slate-900'}`}>
                           Copy Cue List From One List Tab to Another
                         </span>
                       </div>
                       {copyListFeedback && (
-                        <span className="px-2.5 py-0.5 rounded-full bg-emerald-950/70 border border-emerald-500/40 text-emerald-300 text-[11px] font-medium flex items-center gap-1">
-                          <Check className="w-3 h-3 text-emerald-400" />
+                        <span className={`px-2.5 py-0.5 rounded-full border text-[11px] font-medium flex items-center gap-1 ${
+                          isDark
+                            ? 'bg-emerald-950/70 border-emerald-500/40 text-emerald-300'
+                            : 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                        }`}>
+                          <Check className={`w-3 h-3 ${isDark ? 'text-emerald-400' : 'text-emerald-600'}`} />
                           <span>{copyListFeedback}</span>
                         </span>
                       )}
@@ -531,15 +539,15 @@ export const ListManagerModal: React.FC<ListManagerModalProps> = ({
                           }`}
                         >
                           {/* Order / Reorder */}
-                          <td className="py-2.5 px-3 text-center text-neutral-400 font-mono">
+                          <td className={`py-2.5 px-3 text-center font-mono ${isDark ? 'text-neutral-400' : 'text-slate-600'}`}>
                             <div className="flex items-center justify-center gap-1">
-                              <span className="text-[11px] font-bold text-neutral-400 w-4">{idx + 1}</span>
-                              <div className="flex flex-col opacity-30 group-hover:opacity-100 transition-opacity">
+                              <span className={`text-[11px] font-bold w-4 ${isDark ? 'text-neutral-400' : 'text-slate-700'}`}>{idx + 1}</span>
+                              <div className="flex flex-col opacity-40 group-hover:opacity-100 transition-opacity">
                                 <button
                                   type="button"
                                   disabled={idx === 0}
                                   onClick={() => onReorderLists(idx, idx - 1)}
-                                  className="text-neutral-400 hover:text-cyan-400 disabled:opacity-20 p-0.5 cursor-pointer"
+                                  className={`disabled:opacity-20 p-0.5 cursor-pointer ${isDark ? 'text-neutral-400 hover:text-cyan-400' : 'text-slate-500 hover:text-cyan-700'}`}
                                   title="Move Up"
                                 >
                                   <ArrowUp className="w-3 h-3" />
@@ -548,7 +556,7 @@ export const ListManagerModal: React.FC<ListManagerModalProps> = ({
                                   type="button"
                                   disabled={idx === lists.length - 1}
                                   onClick={() => onReorderLists(idx, idx + 1)}
-                                  className="text-neutral-400 hover:text-cyan-400 disabled:opacity-20 p-0.5 cursor-pointer"
+                                  className={`disabled:opacity-20 p-0.5 cursor-pointer ${isDark ? 'text-neutral-400 hover:text-cyan-400' : 'text-slate-500 hover:text-cyan-700'}`}
                                   title="Move Down"
                                 >
                                   <ArrowDown className="w-3 h-3" />
@@ -575,14 +583,14 @@ export const ListManagerModal: React.FC<ListManagerModalProps> = ({
                                 <button
                                   type="button"
                                   onClick={() => handleSaveRename(list.id)}
-                                  className="p-1 text-emerald-400 hover:text-emerald-300 cursor-pointer"
+                                  className={`p-1 cursor-pointer ${isDark ? 'text-emerald-400 hover:text-emerald-300' : 'text-emerald-600 hover:text-emerald-700'}`}
                                 >
                                   <Check className="w-3.5 h-3.5" />
                                 </button>
                                 <button
                                   type="button"
                                   onClick={() => setEditingListId(null)}
-                                  className="p-1 text-neutral-400 hover:text-white cursor-pointer"
+                                  className={`p-1 cursor-pointer ${isDark ? 'text-neutral-400 hover:text-white' : 'text-slate-500 hover:text-slate-900'}`}
                                 >
                                   <X className="w-3.5 h-3.5" />
                                 </button>
@@ -595,11 +603,15 @@ export const ListManagerModal: React.FC<ListManagerModalProps> = ({
                                     style={{ backgroundColor: list.color }}
                                   />
                                 )}
-                                <span className={`font-medium ${isActive ? (isDark ? 'text-cyan-300 font-semibold' : 'text-cyan-700 font-semibold') : (isDark ? 'text-neutral-200' : 'text-slate-800')}`}>
+                                <span className={`font-medium ${isActive ? (isDark ? 'text-cyan-300 font-semibold' : 'text-cyan-800 font-semibold') : (isDark ? 'text-neutral-200' : 'text-slate-900')}`}>
                                   {list.name}
                                 </span>
                                 {isActive && (
-                                  <span className="px-2 py-0.2 bg-cyan-500/20 text-cyan-400 border border-cyan-500/30 rounded-full text-[10px] font-semibold uppercase tracking-wider">
+                                  <span className={`px-2 py-0.2 rounded-full text-[10px] font-semibold uppercase tracking-wider border ${
+                                    isDark
+                                      ? 'bg-cyan-500/20 text-cyan-400 border-cyan-500/30'
+                                      : 'bg-cyan-100 text-cyan-800 border-cyan-300'
+                                  }`}>
                                     Current
                                   </span>
                                 )}
@@ -622,14 +634,14 @@ export const ListManagerModal: React.FC<ListManagerModalProps> = ({
                                     className={`w-3.5 h-3.5 rounded-full border transition-transform hover:scale-115 flex items-center justify-center cursor-pointer ${
                                       isSelected
                                         ? 'ring-2 ring-cyan-400 border-white scale-110'
-                                        : 'border-white/20'
+                                        : isDark ? 'border-white/20' : 'border-slate-300'
                                     }`}
                                     style={{
-                                      backgroundColor: swatch.value || '#24242a',
+                                      backgroundColor: swatch.value || (isDark ? '#24242a' : '#e2e8f0'),
                                     }}
                                   >
                                     {!swatch.value && (
-                                      <span className="text-[8px] font-bold text-neutral-400">×</span>
+                                      <span className={`text-[8px] font-bold ${isDark ? 'text-neutral-400' : 'text-slate-700'}`}>×</span>
                                     )}
                                   </button>
                                 );
@@ -638,9 +650,9 @@ export const ListManagerModal: React.FC<ListManagerModalProps> = ({
                           </td>
 
                           {/* Timer count */}
-                          <td className="py-2.5 px-3 text-center text-neutral-400">
+                          <td className="py-2.5 px-3 text-center">
                             <span className={`font-mono px-2.5 py-0.5 rounded-full text-[11px] border ${
-                              isDark ? 'bg-white/[0.04] border-white/[0.08] text-neutral-300' : 'bg-white/60 border-slate-300 text-slate-700'
+                              isDark ? 'bg-white/[0.04] border-white/[0.08] text-neutral-300' : 'bg-white/75 border-slate-300 text-slate-700'
                             }`}>
                               {list.timerIds.length} timer{list.timerIds.length !== 1 ? 's' : ''}
                             </span>
@@ -649,12 +661,16 @@ export const ListManagerModal: React.FC<ListManagerModalProps> = ({
                           {/* Live Running status */}
                           <td className="py-2.5 px-3 text-center">
                             {runningCount > 0 ? (
-                              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 rounded-full text-[10px] font-semibold animate-pulse">
-                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                              <span className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 border rounded-full text-[10px] font-semibold animate-pulse ${
+                                isDark
+                                  ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30'
+                                  : 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                              }`}>
+                                <span className={`w-1.5 h-1.5 rounded-full ${isDark ? 'bg-emerald-400' : 'bg-emerald-600'}`} />
                                 <span>{runningCount} Running</span>
                               </span>
                             ) : (
-                              <span className="text-[11px] text-neutral-500 font-mono">Idle</span>
+                              <span className={`text-[11px] font-mono ${isDark ? 'text-neutral-500' : 'text-slate-500'}`}>Idle</span>
                             )}
                           </td>
 
@@ -671,7 +687,7 @@ export const ListManagerModal: React.FC<ListManagerModalProps> = ({
                                   Switch
                                 </button>
                               ) : (
-                                <span className="px-2 py-1 text-cyan-400 text-[11px] font-medium">
+                                <span className={`px-2 py-1 text-[11px] font-semibold ${isDark ? 'text-cyan-400' : 'text-cyan-700'}`}>
                                   Viewing
                                 </span>
                               )}
@@ -680,7 +696,11 @@ export const ListManagerModal: React.FC<ListManagerModalProps> = ({
                                 type="button"
                                 onClick={() => handleStartRename(list)}
                                 title="Rename list"
-                                className="p-1.5 text-neutral-400 hover:text-white hover:bg-white/[0.09] rounded-full transition-colors cursor-pointer"
+                                className={`p-1.5 rounded-full transition-colors cursor-pointer ${
+                                  isDark
+                                    ? 'text-neutral-400 hover:text-white hover:bg-white/[0.09]'
+                                    : 'text-slate-600 hover:text-slate-950 hover:bg-slate-200/70'
+                                }`}
                               >
                                 <Edit3 className="w-3.5 h-3.5" />
                               </button>
@@ -689,7 +709,11 @@ export const ListManagerModal: React.FC<ListManagerModalProps> = ({
                                 type="button"
                                 onClick={() => onDuplicateList(list.id)}
                                 title="Duplicate list"
-                                className="p-1.5 text-neutral-400 hover:text-white hover:bg-white/[0.09] rounded-full transition-colors cursor-pointer"
+                                className={`p-1.5 rounded-full transition-colors cursor-pointer ${
+                                  isDark
+                                    ? 'text-neutral-400 hover:text-white hover:bg-white/[0.09]'
+                                    : 'text-slate-600 hover:text-slate-950 hover:bg-slate-200/70'
+                                }`}
                               >
                                 <Copy className="w-3.5 h-3.5" />
                               </button>
@@ -699,7 +723,11 @@ export const ListManagerModal: React.FC<ListManagerModalProps> = ({
                                   type="button"
                                   onClick={() => onSaveListAsTemplate(list.id)}
                                   title="Save list as template"
-                                  className="p-1.5 text-neutral-400 hover:text-cyan-400 hover:bg-white/[0.09] rounded-full transition-colors cursor-pointer"
+                                  className={`p-1.5 rounded-full transition-colors cursor-pointer ${
+                                    isDark
+                                      ? 'text-neutral-400 hover:text-cyan-400 hover:bg-white/[0.09]'
+                                      : 'text-slate-600 hover:text-cyan-700 hover:bg-slate-200/70'
+                                  }`}
                                 >
                                   <BookmarkPlus className="w-3.5 h-3.5" />
                                 </button>
@@ -709,14 +737,20 @@ export const ListManagerModal: React.FC<ListManagerModalProps> = ({
                                 type="button"
                                 onClick={() => onExportList(list.id)}
                                 title="Export single list (.json)"
-                                className="p-1.5 text-neutral-400 hover:text-cyan-400 hover:bg-white/[0.09] rounded-full transition-colors cursor-pointer"
+                                className={`p-1.5 rounded-full transition-colors cursor-pointer ${
+                                  isDark
+                                    ? 'text-neutral-400 hover:text-cyan-400 hover:bg-white/[0.09]'
+                                    : 'text-slate-600 hover:text-cyan-700 hover:bg-slate-200/70'
+                                }`}
                               >
                                 <Download className="w-3.5 h-3.5" />
                               </button>
 
                               {/* Delete confirmation */}
                               {deleteConfirmId === list.id ? (
-                                <div className="inline-flex items-center gap-1 bg-red-950/75 p-0.5 rounded-full border border-red-500/40">
+                                <div className={`inline-flex items-center gap-1 p-0.5 rounded-full border ${
+                                  isDark ? 'bg-red-950/75 border-red-500/40' : 'bg-red-50 border-red-300'
+                                }`}>
                                   <button
                                     type="button"
                                     onClick={() => {
@@ -730,7 +764,9 @@ export const ListManagerModal: React.FC<ListManagerModalProps> = ({
                                   <button
                                     type="button"
                                     onClick={() => setDeleteConfirmId(null)}
-                                    className="px-1.5 text-neutral-300 hover:text-white text-[10px] cursor-pointer"
+                                    className={`px-1.5 text-[10px] cursor-pointer ${
+                                      isDark ? 'text-neutral-300 hover:text-white' : 'text-slate-700 hover:text-slate-950'
+                                    }`}
                                   >
                                     Cancel
                                   </button>
@@ -741,7 +777,11 @@ export const ListManagerModal: React.FC<ListManagerModalProps> = ({
                                   disabled={lists.length <= 1}
                                   onClick={() => setDeleteConfirmId(list.id)}
                                   title={lists.length <= 1 ? 'Cannot delete the sole list' : 'Delete list'}
-                                  className="p-1.5 text-neutral-400 hover:text-red-400 hover:bg-white/[0.09] rounded-full disabled:opacity-20 transition-colors cursor-pointer"
+                                  className={`p-1.5 rounded-full disabled:opacity-25 transition-colors cursor-pointer ${
+                                    isDark
+                                      ? 'text-neutral-400 hover:text-red-400 hover:bg-white/[0.09]'
+                                      : 'text-slate-600 hover:text-red-600 hover:bg-red-50'
+                                  }`}
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
                                 </button>
@@ -762,10 +802,10 @@ export const ListManagerModal: React.FC<ListManagerModalProps> = ({
             <div className="space-y-4">
               <div className="glass-subcard p-4 rounded-2xl">
                 <h3 className={`text-xs font-semibold mb-1 flex items-center gap-1.5 ${isDark ? 'text-white' : 'text-slate-900'}`}>
-                  <Upload className="w-4 h-4 text-cyan-400" />
+                  <Upload className={`w-4 h-4 ${isDark ? 'text-cyan-400' : 'text-cyan-700'}`} />
                   <span>Import Timer List or System Backup</span>
                 </h3>
-                <p className={`text-[11px] mb-3 ${isDark ? 'text-neutral-400' : 'text-slate-500'}`}>
+                <p className={`text-[11px] mb-3 ${isDark ? 'text-neutral-400' : 'text-slate-600'}`}>
                   Upload an exported JSON file (`protimer-*.json`) or paste raw JSON. Supports single list exports or full backups.
                 </p>
 
@@ -791,7 +831,7 @@ export const ListManagerModal: React.FC<ListManagerModalProps> = ({
                       onChange={() => setImportMode('replace')}
                       className="accent-cyan-500"
                     />
-                    <span className="text-amber-400">Replace All Lists (Full Restore)</span>
+                    <span className={isDark ? 'text-amber-400' : 'text-amber-700 font-medium'}>Replace All Lists (Full Restore)</span>
                   </label>
                 </div>
 
@@ -812,7 +852,7 @@ export const ListManagerModal: React.FC<ListManagerModalProps> = ({
                     <Upload className="w-4 h-4" />
                     <span>Choose JSON File...</span>
                   </button>
-                  <span className="text-xs text-neutral-400">or paste JSON data below</span>
+                  <span className={`text-xs ${isDark ? 'text-neutral-400' : 'text-slate-600'}`}>or paste JSON data below</span>
                 </div>
 
                 {/* Text area */}
@@ -835,7 +875,11 @@ export const ListManagerModal: React.FC<ListManagerModalProps> = ({
                   </button>
 
                   {importStatus && (
-                    <div className={`text-xs flex items-center gap-1.5 ${importStatus.success ? 'text-emerald-400' : 'text-red-400'}`}>
+                    <div className={`text-xs flex items-center gap-1.5 ${
+                      importStatus.success
+                        ? isDark ? 'text-emerald-400' : 'text-emerald-700'
+                        : isDark ? 'text-red-400' : 'text-red-700'
+                    }`}>
                       {importStatus.success ? <CheckCircle2 className="w-4 h-4" /> : <AlertTriangle className="w-4 h-4" />}
                       <span>{importStatus.message}</span>
                     </div>
@@ -852,7 +896,7 @@ export const ListManagerModal: React.FC<ListManagerModalProps> = ({
                 <div className="flex items-start justify-between gap-4 mb-3">
                   <div>
                     <h3 className={`text-xs font-semibold mb-1 flex items-center gap-1.5 ${isDark ? 'text-white' : 'text-slate-900'}`}>
-                      <Sparkles className="w-4 h-4 text-cyan-400" />
+                      <Sparkles className={`w-4 h-4 ${isDark ? 'text-cyan-400' : 'text-cyan-700'}`} />
                       <span>Multi-List Concurrency & Independence Verification</span>
                     </h3>
                     <p className={`text-[11px] leading-relaxed ${isDark ? 'text-neutral-400' : 'text-slate-600'}`}>
@@ -885,23 +929,35 @@ export const ListManagerModal: React.FC<ListManagerModalProps> = ({
                   <div className="mt-4 space-y-3">
                     <div className={`p-3 rounded-2xl border text-xs flex items-center gap-2 ${
                       testResult.success 
-                        ? 'bg-emerald-950/40 border-emerald-500/40 text-emerald-300' 
-                        : 'bg-red-950/40 border-red-500/40 text-red-300'
+                        ? isDark
+                          ? 'bg-emerald-950/40 border-emerald-500/40 text-emerald-300'
+                          : 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                        : isDark
+                          ? 'bg-red-950/40 border-red-500/40 text-red-300'
+                          : 'bg-red-50 border-red-300 text-red-800'
                     }`}>
-                      {testResult.success ? <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400" /> : <AlertTriangle className="w-4 h-4 shrink-0 text-red-400" />}
+                      {testResult.success ? <CheckCircle2 className={`w-4 h-4 shrink-0 ${isDark ? 'text-emerald-400' : 'text-emerald-600'}`} /> : <AlertTriangle className={`w-4 h-4 shrink-0 ${isDark ? 'text-red-400' : 'text-red-600'}`} />}
                       <span className="font-semibold">{testResult.message}</span>
                     </div>
 
                     <div className="glass-input rounded-2xl p-3 max-h-56 overflow-y-auto font-mono text-[11px] space-y-1">
                       {testResult.logs.map((line, idx) => (
-                        <div key={idx} className={line.includes('SUCCESS') ? 'text-emerald-400 font-bold' : line.includes('FAIL') ? 'text-red-400 font-bold' : ''}>
+                        <div key={idx} className={
+                          line.includes('SUCCESS')
+                            ? isDark ? 'text-emerald-400 font-bold' : 'text-emerald-700 font-bold'
+                            : line.includes('FAIL')
+                            ? isDark ? 'text-red-400 font-bold' : 'text-red-700 font-bold'
+                            : ''
+                        }>
                           {line}
                         </div>
                       ))}
                     </div>
                   </div>
                 ) : (
-                  <div className="mt-4 p-4 border border-dashed border-white/[0.12] rounded-2xl text-center text-xs text-neutral-500">
+                  <div className={`mt-4 p-4 border border-dashed rounded-2xl text-center text-xs ${
+                    isDark ? 'border-white/[0.12] text-neutral-500' : 'border-slate-300 text-slate-600'
+                  }`}>
                     Click &quot;Run Sanity Test&quot; to execute real-time automated verification of multi-list timer concurrency.
                   </div>
                 )}
@@ -912,12 +968,12 @@ export const ListManagerModal: React.FC<ListManagerModalProps> = ({
 
         {/* Footer */}
         <div className={`px-5 py-3 border-t flex items-center justify-between text-xs ${
-          isDark ? 'border-white/[0.08] bg-white/[0.02] text-neutral-400' : 'border-slate-200/80 bg-white/30 text-slate-500'
+          isDark ? 'border-white/[0.08] bg-white/[0.02] text-neutral-400' : 'border-slate-200/80 bg-white/30 text-slate-600'
         }`}>
           <div className="flex items-center gap-2">
             <span>Lists: <strong>{lists.length}</strong></span>
             <span>•</span>
-            <span>Active List: <strong className="text-cyan-400">{lists.find(l => l.id === activeListId)?.name}</strong></span>
+            <span>Active List: <strong className={isDark ? 'text-cyan-400' : 'text-cyan-700'}>{lists.find(l => l.id === activeListId)?.name}</strong></span>
           </div>
 
           <button

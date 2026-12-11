@@ -14,6 +14,7 @@ import { MessageOverlay } from '../messages/MessageOverlay';
 import { resolveBackgroundImageForList, resolveLogoImageForList } from '../types';
 import { formatClock, formatDate, formatSeconds } from '../utilities/timeFormatters';
 import {
+  BackgroundMedia,
   getElementOffsetTransform,
   getLogoLocationClasses,
   getTargetCanvasStyles,
@@ -138,19 +139,10 @@ export const FullscreenDisplay: React.FC<FullscreenDisplayProps> = ({
         style={outerStyle}
       >
         {activeBackgroundImageUrl && (
-          <img
+          <BackgroundMedia
             src={activeBackgroundImageUrl}
-            alt=""
-            decoding="sync"
-            draggable={false}
-            className={`absolute inset-0 w-full h-full pointer-events-none select-none z-0 ${
-              backgroundFit === 'contain' ? 'object-contain' : 'object-cover'
-            }`}
-            style={{
-              opacity: Math.min(1, Math.max(0, backgroundOpacity / 100)),
-              transform: 'translateZ(0)',
-              backfaceVisibility: 'hidden',
-            }}
+            fit={backgroundFit}
+            opacity={backgroundOpacity}
           />
         )}
 
@@ -368,7 +360,7 @@ export const FullscreenDisplay: React.FC<FullscreenDisplayProps> = ({
         return (
           <div
             key="timer_list"
-            className="bg-black/65 border border-white/15 rounded-lg px-4 py-2.5 backdrop-blur-xs max-w-[85vw]"
+            className="bg-black/80 border border-white/15 rounded-lg px-4 py-2.5 max-w-[85vw]"
             style={{
               fontFamily: resolveFontFamily(timerListCfg?.font),
               ...resolveFontStyleCss(timerListCfg?.fontStyle),
@@ -504,21 +496,12 @@ export const FullscreenDisplay: React.FC<FullscreenDisplayProps> = ({
       }`}
       style={outerStyle}
     >
-      {/* Uploaded Background Image Layer (pure black bg-black when no image is uploaded or removed) */}
+      {/* Uploaded Background Media Layer (pure black bg-black when no image/video is uploaded or removed) */}
       {activeBackgroundImageUrl && (
-        <img
+        <BackgroundMedia
           src={activeBackgroundImageUrl}
-          alt=""
-          decoding="sync"
-          draggable={false}
-          className={`absolute inset-0 w-full h-full pointer-events-none select-none z-0 ${
-            backgroundFit === 'contain' ? 'object-contain' : 'object-cover'
-          }`}
-          style={{
-            opacity: Math.min(1, Math.max(0, backgroundOpacity / 100)),
-            transform: 'translateZ(0)',
-            backfaceVisibility: 'hidden',
-          }}
+          fit={backgroundFit}
+          opacity={backgroundOpacity}
         />
       )}
 

@@ -46,6 +46,7 @@ interface TimerTableProps {
   onDuplicate: (id: string) => void;
   onDelete: (id: string) => void;
   onRename: (id: string, newName: string) => void;
+  onEditDuration?: (id: string, newDurationSeconds: number) => void;
   onChangeType?: (id: string, type: TimerType) => void;
   onChangeEndAction?: (id: string, endAction: EndAction) => void;
   onChangeTimerColor?: (id: string, colorTag?: string) => void;
@@ -77,6 +78,7 @@ export const TimerTable: React.FC<TimerTableProps> = ({
   onDuplicate,
   onDelete,
   onRename,
+  onEditDuration,
   onChangeType,
   onChangeEndAction,
   onChangeTimerColor,
@@ -312,7 +314,7 @@ export const TimerTable: React.FC<TimerTableProps> = ({
                     style={{ backgroundColor: activeListColor }}
                   />
                 ) : (
-                  <Palette className="w-3 h-3 text-cyan-400" />
+                  <Palette className={`w-3 h-3 ${isDark ? 'text-cyan-400' : 'text-cyan-700'}`} />
                 )}
                 <span>Cue List Color</span>
               </button>
@@ -353,7 +355,7 @@ export const TimerTable: React.FC<TimerTableProps> = ({
                           }}
                         >
                           {!swatch.value && (
-                            <span className="text-[9px] font-bold text-neutral-400">×</span>
+                            <span className={`text-[9px] font-bold ${isDark ? 'text-neutral-400' : 'text-slate-600'}`}>×</span>
                           )}
                         </button>
                       );
@@ -373,7 +375,7 @@ export const TimerTable: React.FC<TimerTableProps> = ({
                 title="Copy all cues in this cue list to another list tab"
                 className="glass-btn glass-btn-subtle px-3 py-1 rounded-full text-[11px] font-medium flex items-center gap-1.5 cursor-pointer"
               >
-                <FolderInput className="w-3 h-3 text-cyan-400" />
+                <FolderInput className={`w-3 h-3 ${isDark ? 'text-cyan-400' : 'text-cyan-700'}`} />
                 <span>Copy Cue List To...</span>
               </button>
 
@@ -597,6 +599,7 @@ export const TimerTable: React.FC<TimerTableProps> = ({
                 onDuplicate={() => onDuplicate(timer.id)}
                 onDelete={() => onDelete(timer.id)}
                 onRename={(newName) => onRename(timer.id, newName)}
+                onEditDuration={onEditDuration ? (newSec) => onEditDuration(timer.id, newSec) : undefined}
                 onChangeType={onChangeType ? (type) => onChangeType(timer.id, type) : undefined}
                 onChangeEndAction={onChangeEndAction ? (endAction) => onChangeEndAction(timer.id, endAction) : undefined}
                 onChangeColor={onChangeTimerColor ? (colorTag) => onChangeTimerColor(timer.id, colorTag) : undefined}
@@ -627,7 +630,7 @@ export const TimerTable: React.FC<TimerTableProps> = ({
             Click here to add a timer
           </span>
           <span className={`text-[11px] mt-0.5 ${isDark ? 'text-neutral-500' : 'text-slate-400'}`}>
-            Default settings from Options &rarr; Preferences
+            Default settings from Settings &rarr; Preferences
           </span>
         </div>
       </div>

@@ -23,7 +23,7 @@ import {
   Palette
 } from 'lucide-react';
 import { TimerItem, TimerStatus, EndAction, TimerType } from '../types';
-import { formatSeconds, calculateEndTime } from '../utilities/timeFormatters';
+import { formatSeconds, calculateEndTime, parseDurationInput } from '../utilities/timeFormatters';
 import { useTheme } from '../hooks';
 import { computeActiveAlert, timerManagerService } from '../services/timerManager';
 import { CUE_COLOR_SWATCHES } from './ContextMenu';
@@ -44,6 +44,7 @@ interface TimerRowProps {
   onDuplicate: () => void;
   onDelete: () => void;
   onRename: (newName: string) => void;
+  onEditDuration?: (newDurationSeconds: number) => void;
   onChangeType?: (type: TimerType) => void;
   onChangeEndAction?: (endAction: EndAction) => void;
   onChangeColor?: (colorTag?: string) => void;
@@ -68,6 +69,7 @@ export const TimerRow: React.FC<TimerRowProps> = ({
   onDuplicate,
   onDelete,
   onRename,
+  onEditDuration,
   onChangeType,
   onChangeEndAction,
   onChangeColor,
@@ -79,6 +81,9 @@ export const TimerRow: React.FC<TimerRowProps> = ({
   const { isDark } = useTheme();
   const [isEditingName, setIsEditingName] = useState(false);
   const [nameValue, setNameValue] = useState(timer.name);
+  const [isEditingDuration, setIsEditingDuration] = useState(false);
+  const [durationValue, setDurationValue] = useState('');
+  const durationCancelledRef = useRef(false);
   const [isColorMenuOpen, setIsColorMenuOpen] = useState(false);
   const colorMenuRef = useRef<HTMLDivElement>(null);
 
@@ -156,6 +161,32 @@ export const TimerRow: React.FC<TimerRowProps> = ({
     setIsEditingName(false);
   };
 
+  const commitDurationEdit = () => {
+    if (durationCancelledRef.current) {
+      durationCancelledRef.current = false;
+      setIsEditingDuration(false);
+      return;
+    }
+    const parsed = parseDurationInput(durationValue);
+    if (parsed !== null && parsed !== timer.durationSeconds && onEditDuration) {
+      onEditDuration(parsed);
+    }
+    setIsEditingDuration(false);
+  };
+
+  const handleDurationSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    commitDurationEdit();
+  };
+
+  const handleDurationDoubleClick = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!onEditDuration || timer.type === 'digital_clock') return;
+    durationCancelledRef.current = false;
+    setDurationValue(formatSeconds(timer.durationSeconds, true));
+    setIsEditingDuration(true);
+  };
+
   const handleDoubleClick = (e: React.MouseEvent) => {
     e.stopPropagation();
     onEdit();
@@ -222,7 +253,7 @@ export const TimerRow: React.FC<TimerRowProps> = ({
 
   return (
     <tr
-      draggable={!isEditingName}
+      draggable={!isEditingName && !isEditingDuration}
       onDragStart={(e) => onDragStart(e, index)}
       onDragOver={(e) => onDragOver(e, index)}
       onDrop={(e) => onDrop(e, index)}
@@ -329,11 +360,47 @@ export const TimerRow: React.FC<TimerRowProps> = ({
         {isEmptyCue ? (timer.startTime || '') : (timer.startTime || '--:--:--')}
       </td>
 
-      {/* 4. Duration */}
-      <td className={`py-2 px-3 font-mono ${cellBorder} tabular-nums whitespace-nowrap ${
-        isActive ? (isDark ? 'text-red-100 font-bold' : 'text-red-950 font-bold') : (isDark ? 'text-neutral-200' : 'text-slate-800')
-      }`}>
-        {isEmptyCue && timer.durationSeconds === 0 ? '' : formatSeconds(timer.durationSeconds, true)}
+      {/* 4. Duration (Double-Click Inline Editable) */}
+      <td
+        onDoubleClick={handleDurationDoubleClick}
+        title={timer.type === 'digital_clock' ? 'Digital Clock follows time of day' : 'Double-click to edit duration inline'}
+        className={`py-2 px-3 font-mono ${cellBorder} tabular-nums whitespace-nowrap ${
+          isActive ? (isDark ? 'text-red-100 font-bold' : 'text-red-950 font-bold') : (isDark ? 'text-neutral-200' : 'text-slate-800')
+        } ${timer.type !== 'digital_clock' && onEditDuration ? 'cursor-text' : ''}`}
+      >
+        {isEditingDuration ? (
+          <form
+            onSubmit={handleDurationSubmit}
+            onClick={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => e.stopPropagation()}
+            className="flex items-center gap-1"
+          >
+            <input
+              type="text"
+              value={durationValue}
+              onChange={(e) => setDurationValue(e.target.value)}
+              onFocus={(e) => e.currentTarget.select()}
+              onBlur={commitDurationEdit}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  durationCancelledRef.current = true;
+                  setIsEditingDuration(false);
+                }
+              }}
+              placeholder="00:05:00"
+              title="Enter HH:MM:SS, MM:SS, 10m, or 90s (Enter to save, Esc to cancel)"
+              autoFocus
+              className={`w-22 px-1.5 py-0.5 border border-cyan-500 rounded font-mono text-xs focus:outline-hidden ${
+                isDark ? 'bg-[#080b10] text-white' : 'bg-white text-slate-900'
+              }`}
+            />
+          </form>
+        ) : (
+          <span className={timer.type !== 'digital_clock' && onEditDuration ? 'hover:underline decoration-dotted underline-offset-4' : undefined}>
+            {isEmptyCue && timer.durationSeconds === 0 ? '' : formatSeconds(timer.durationSeconds, true)}
+          </span>
+        )}
       </td>
 
       {/* 5. End Time */}
@@ -567,7 +634,7 @@ export const TimerRow: React.FC<TimerRowProps> = ({
                         }}
                       >
                         {!swatch.value && (
-                          <span className="text-[8px] font-bold text-neutral-400">×</span>
+                          <span className={`text-[8px] font-bold ${isDark ? 'text-neutral-400' : 'text-slate-600'}`}>×</span>
                         )}
                       </button>
                     );

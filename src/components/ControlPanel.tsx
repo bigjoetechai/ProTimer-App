@@ -30,7 +30,9 @@ import {
   Flag,
   Check,
   X,
-  Sliders
+  Sliders,
+  Mic,
+  Loader2
 } from 'lucide-react';
 import { DigitDisplay } from './DigitDisplay';
 import { TimerItem, TimerStatus } from '../types';
@@ -65,6 +67,8 @@ interface ControlPanelProps {
   onToggleClock: () => void;
   onEditMessage: () => void;
   onToggleMessageShow: () => void;
+  voiceState?: 'idle' | 'recording' | 'processing';
+  onToggleVoiceCommand?: () => void;
 }
 
 export const ControlPanel: React.FC<ControlPanelProps> = ({
@@ -94,6 +98,8 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
   onToggleClock,
   onEditMessage,
   onToggleMessageShow,
+  voiceState = 'idle',
+  onToggleVoiceCommand,
 }) => {
   const { isDark } = useTheme();
   const handleMove = onMove || onCue;
@@ -247,7 +253,53 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
             <span className={`text-[10px] font-medium tracking-wide ${labelColor}`}>Restart</span>
           </div>
 
-          {/* 6. Stopwatch Lap (Shown for Stopwatch) */}
+          {/* 6. Hands-Free Voice Control */}
+          {onToggleVoiceCommand && (
+            <div className="flex flex-col items-center gap-1 group">
+              <button
+                type="button"
+                onClick={onToggleVoiceCommand}
+                disabled={voiceState === 'processing'}
+                title={
+                  voiceState === 'recording'
+                    ? 'Stop listening and run voice command'
+                    : voiceState === 'processing'
+                    ? 'Understanding voice command...'
+                    : 'Hands-Free Voice Control (click to speak, click again to run)'
+                }
+                className={`glass-btn w-12 h-10 rounded-full flex items-center justify-center cursor-pointer disabled:opacity-75 disabled:cursor-wait ${
+                  voiceState === 'recording'
+                    ? 'glass-btn-red-active ring-2 ring-red-400/70 animate-pulse'
+                    : voiceState === 'processing'
+                    ? 'glass-btn-cyan-active'
+                    : 'glass-btn-purple'
+                }`}
+              >
+                {voiceState === 'processing' ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Mic
+                    className={`w-4 h-4 group-hover:scale-105 transition-transform ${
+                      voiceState === 'recording'
+                        ? 'text-white'
+                        : isDark
+                        ? 'text-purple-300'
+                        : 'text-purple-700'
+                    }`}
+                  />
+                )}
+              </button>
+              <span className={`text-[10px] font-medium tracking-wide ${labelColor}`}>
+                {voiceState === 'recording'
+                  ? 'Listening'
+                  : voiceState === 'processing'
+                  ? 'Working'
+                  : 'Voice'}
+              </span>
+            </div>
+          )}
+
+          {/* 7. Stopwatch Lap (Shown for Stopwatch) */}
           {isStopwatch && onRecordLap && (
             <div className={`flex flex-col items-center gap-1 group pl-2 border-l ${isDark ? 'border-white/[0.08]' : 'border-slate-300'}`}>
               <button

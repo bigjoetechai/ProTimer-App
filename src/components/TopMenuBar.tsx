@@ -7,8 +7,6 @@ import React, { useState, useRef, useEffect } from 'react';
 import { 
   Undo2, 
   Redo2, 
-  Moon, 
-  Sun, 
   Cloud, 
   Edit3, 
   Settings, 
@@ -16,12 +14,10 @@ import {
   User,
   Bell,
   Monitor,
-  Keyboard,
   Check,
   CheckCircle2,
   Wifi,
   Globe,
-  Maximize2,
   Info,
   Mail,
   FileText,
@@ -30,6 +26,7 @@ import {
   Download,
   ExternalLink,
   X,
+  MessageSquarePlus,
 } from 'lucide-react';
 import { useWindowManager } from '../hooks';
 import { APP_VERSION_TAG } from '../constants/appVersion';
@@ -39,9 +36,8 @@ import { updateService } from '../services/updateService';
 interface TopMenuBarProps {
   currentListName: string;
   isDark: boolean;
-  onToggleTheme: () => void;
   onOpenSettings: () => void;
-  onOpenShortcuts?: () => void;
+  onOpenFeedback?: () => void;
   onOpenLanModal?: () => void;
   isGlobalLiveActive?: boolean;
   onOpenGlobalLive?: () => void;
@@ -74,9 +70,8 @@ interface TopMenuBarProps {
 export const TopMenuBar: React.FC<TopMenuBarProps> = ({
   currentListName,
   isDark,
-  onToggleTheme,
   onOpenSettings,
-  onOpenShortcuts,
+  onOpenFeedback,
   onOpenLanModal,
   isGlobalLiveActive = false,
   onOpenGlobalLive,
@@ -133,7 +128,6 @@ export const TopMenuBar: React.FC<TopMenuBarProps> = ({
 
   const {
     toggleMaximize,
-    toggleAppFullscreen,
     resetToDefaultSize,
   } = useWindowManager();
 
@@ -200,10 +194,10 @@ export const TopMenuBar: React.FC<TopMenuBarProps> = ({
   const menuBtnClass = (isActive: boolean) =>
     `flex items-center gap-1 px-3 py-1 rounded-full transition-all cursor-pointer select-none ${
       isActive
-        ? 'glass-btn glass-btn-subtle text-white'
+        ? `glass-btn glass-btn-subtle ${isDark ? 'text-white' : 'text-slate-950 font-semibold'}`
         : isDark
           ? 'text-neutral-300 hover:text-white hover:bg-white/[0.08] border border-transparent hover:border-white/[0.12]'
-          : 'text-slate-700 hover:text-slate-900 hover:bg-white/60 border border-transparent hover:border-slate-300/60'
+          : 'text-slate-800 hover:text-slate-950 hover:bg-white/70 border border-transparent hover:border-slate-300/60'
     }`;
 
   const dropdownBaseClass = (width = 'w-48') =>
@@ -687,19 +681,19 @@ export const TopMenuBar: React.FC<TopMenuBarProps> = ({
           )}
         </div>
 
-        {/* 4. OPTIONS MENU */}
+        {/* 4. SETTINGS MENU */}
         <div className="relative">
           <button
             type="button"
-            onClick={() => setActiveMenu(activeMenu === 'options' ? null : 'options')}
-            className={menuBtnClass(activeMenu === 'options')}
+            onClick={() => setActiveMenu(activeMenu === 'settings' ? null : 'settings')}
+            className={menuBtnClass(activeMenu === 'settings')}
           >
             <Settings className={`w-3 h-3 ${isDark ? 'text-neutral-400' : 'text-slate-500'}`} />
-            <span>Options</span>
+            <span>Settings</span>
             <ChevronDown className="w-3 h-3 opacity-60" />
           </button>
 
-          {activeMenu === 'options' && (
+          {activeMenu === 'settings' && (
             <div className={dropdownBaseClass('w-56')}>
               <button
                 onClick={() => {
@@ -709,7 +703,7 @@ export const TopMenuBar: React.FC<TopMenuBarProps> = ({
                 className={`${dropdownItemClass} gap-2`}
               >
                 <Settings className="w-3.5 h-3.5 text-cyan-500" />
-                <span>General Preferences...</span>
+                <span>Preferences...</span>
               </button>
               <button
                 onClick={() => {
@@ -721,23 +715,6 @@ export const TopMenuBar: React.FC<TopMenuBarProps> = ({
                 <Bell className="w-3.5 h-3.5 text-cyan-400" />
                 <span>Alerts Configuration...</span>
               </button>
-              <button
-                onClick={() => {
-                  if (onOpenShortcuts) {
-                    onOpenShortcuts();
-                  } else {
-                    onOpenSettings();
-                  }
-                  setActiveMenu(null);
-                }}
-                className={`${dropdownItemClass} justify-between`}
-              >
-                <div className="flex items-center gap-2">
-                  <Keyboard className="w-3.5 h-3.5 text-amber-500" />
-                  <span>Keyboard Shortcuts Manager...</span>
-                </div>
-                <span className={`text-[10px] font-mono ${isDark ? 'text-neutral-500' : 'text-slate-400'}`}>Ctrl+K</span>
-              </button>
               {onOpenLanModal && (
                 <button
                   onClick={() => {
@@ -748,6 +725,19 @@ export const TopMenuBar: React.FC<TopMenuBarProps> = ({
                 >
                   <Wifi className="w-3.5 h-3.5 text-emerald-500" />
                   <span>LAN Remote & QR Codes Hub...</span>
+                </button>
+              )}
+              {onOpenFeedback && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onOpenFeedback();
+                    setActiveMenu(null);
+                  }}
+                  className={`${dropdownItemClass} gap-2`}
+                >
+                  <MessageSquarePlus className="w-3.5 h-3.5 text-cyan-400" />
+                  <span>Feedback & GitHub Issues...</span>
                 </button>
               )}
               {onRunIndependenceTest && (
@@ -767,40 +757,6 @@ export const TopMenuBar: React.FC<TopMenuBarProps> = ({
               )}
 
               <div className={dropdownDividerClass} />
-
-              {/* Theme Toggle in Menu */}
-              <button
-                type="button"
-                onClick={() => {
-                  onToggleTheme();
-                  setActiveMenu(null);
-                }}
-                className={`${dropdownItemClass} justify-between`}
-              >
-                <div className="flex items-center gap-2">
-                  {isDark ? <Sun className="w-3.5 h-3.5 text-amber-500" /> : <Moon className="w-3.5 h-3.5 text-blue-500" />}
-                  <span>{isDark ? 'Switch to Light Theme' : 'Switch to Dark Theme'}</span>
-                </div>
-                <span className={`text-[10px] font-mono ${isDark ? 'text-neutral-500' : 'text-slate-400'}`}>Toggle</span>
-              </button>
-
-              <div className={dropdownDividerClass} />
-
-              {/* Mode A: Application Fullscreen */}
-              <button
-                type="button"
-                onClick={() => {
-                  toggleAppFullscreen();
-                  setActiveMenu(null);
-                }}
-                className={`${dropdownItemClass} justify-between`}
-              >
-                <div className="flex items-center gap-2">
-                  <Maximize2 className="w-3.5 h-3.5 text-cyan-500" />
-                  <span>Application Fullscreen (Mode A)</span>
-                </div>
-                <span className={`text-[10px] font-mono ${isDark ? 'text-neutral-500' : 'text-slate-400'}`}>F11</span>
-              </button>
 
               {/* Reset to 1200 x 800 Default Size */}
               <button
@@ -907,33 +863,6 @@ export const TopMenuBar: React.FC<TopMenuBarProps> = ({
             </div>
           )}
         </div>
-
-        {/* Keyboard Shortcuts Manager Button */}
-        {onOpenShortcuts && (
-          <button
-            type="button"
-            onClick={onOpenShortcuts}
-            title="Keyboard Shortcuts Manager (Ctrl+K)"
-            aria-label="Open Keyboard Shortcuts Manager"
-            className="glass-btn glass-btn-subtle w-7 h-7 rounded-full flex items-center justify-center cursor-pointer"
-          >
-            <Keyboard className="w-3.5 h-3.5 text-amber-500 dark:text-amber-400" />
-          </button>
-        )}
-
-        {/* Theme Toggle Button */}
-        <button
-          type="button"
-          onClick={onToggleTheme}
-          title={isDark ? 'Switch to Light Theme' : 'Switch to Dark Theme'}
-          className="glass-btn glass-btn-subtle w-7 h-7 rounded-full flex items-center justify-center cursor-pointer"
-        >
-          {isDark ? (
-            <Moon className="w-3.5 h-3.5 text-cyan-400" />
-          ) : (
-            <Sun className="w-3.5 h-3.5 text-amber-500" />
-          )}
-        </button>
 
         {/* Cloud & Global Live Status Icon */}
         <div className="relative">
@@ -1092,7 +1021,7 @@ export const TopMenuBar: React.FC<TopMenuBarProps> = ({
                     <li>Double-click any cue row to edit duration, alerts, and end actions.</li>
                     <li>Use <strong>Fullscreen</strong> or <strong>Multi FS</strong> to send live output to an external monitor.</li>
                     <li>Click <strong>Preview</strong> or <strong>Presenter</strong> to toggle floating always-on-top monitors.</li>
-                    <li>Open <strong>Options → Preferences</strong> to customize fonts, sizes, positions, and backgrounds.</li>
+                    <li>Open <strong>Settings → Preferences</strong> to customize fonts, sizes, positions, and backgrounds.</li>
                   </ul>
                 </div>
               )}
@@ -1119,7 +1048,7 @@ export const TopMenuBar: React.FC<TopMenuBarProps> = ({
                   </div>
 
                   {updateInfo.status === 'checking' && (
-                    <div className="flex items-center gap-2 text-cyan-400 font-semibold">
+                    <div className={`flex items-center gap-2 font-semibold ${isDark ? 'text-cyan-400' : 'text-cyan-700'}`}>
                       <RotateCcw className="w-4 h-4 animate-spin" />
                       <span>Checking GitHub Releases for updates...</span>
                     </div>
@@ -1127,7 +1056,7 @@ export const TopMenuBar: React.FC<TopMenuBarProps> = ({
 
                   {updateInfo.status === 'downloading' && (
                     <div className="space-y-2">
-                      <div className="flex items-center justify-between text-cyan-400 font-semibold">
+                      <div className={`flex items-center justify-between font-semibold ${isDark ? 'text-cyan-400' : 'text-cyan-700'}`}>
                         <span>Downloading ProTimer v{updateInfo.availableVersion || 'latest'}...</span>
                         <span>{Math.round(updateInfo.percent || 0)}%</span>
                       </div>
@@ -1147,7 +1076,7 @@ export const TopMenuBar: React.FC<TopMenuBarProps> = ({
 
                   {updateInfo.status === 'available' && (
                     <div className="space-y-2.5">
-                      <div className="flex items-center gap-2 text-cyan-400 font-semibold">
+                      <div className={`flex items-center gap-2 font-semibold ${isDark ? 'text-cyan-400' : 'text-cyan-700'}`}>
                         <Download className="w-4 h-4" />
                         <span>New version ProTimer v{updateInfo.availableVersion || 'latest'} is available!</span>
                       </div>
@@ -1211,7 +1140,7 @@ export const TopMenuBar: React.FC<TopMenuBarProps> = ({
 
                   {(updateInfo.status === 'idle' || updateInfo.status === 'up-to-date') && (
                     <>
-                      <div className="flex items-center gap-2 text-emerald-400 font-semibold">
+                      <div className={`flex items-center gap-2 font-semibold ${isDark ? 'text-emerald-400' : 'text-emerald-700'}`}>
                         <CheckCircle2 className="w-4 h-4" />
                         <span>You are running the latest version ({APP_VERSION_TAG})</span>
                       </div>
@@ -1223,7 +1152,7 @@ export const TopMenuBar: React.FC<TopMenuBarProps> = ({
 
                   {updateInfo.status === 'error' && (
                     <div className="space-y-2">
-                      <div className="flex items-center gap-2 text-amber-400 font-semibold">
+                      <div className={`flex items-center gap-2 font-semibold ${isDark ? 'text-amber-400' : 'text-amber-700'}`}>
                         <Info className="w-4 h-4" />
                         <span>Update Check Notice</span>
                       </div>

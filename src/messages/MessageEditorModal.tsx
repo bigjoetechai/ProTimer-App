@@ -4,9 +4,10 @@
  */
 
 import React, { useState, useEffect } from 'react';
-import { X, Send, EyeOff, AlertCircle } from 'lucide-react';
+import { X, Send, EyeOff, AlertCircle, Languages, Wand2, Loader2 } from 'lucide-react';
 import { StageMessage } from '../types';
 import { useTheme } from '../hooks';
+import { aiService } from '../services/aiService';
 
 interface MessageEditorModalProps {
   isOpen: boolean;
@@ -25,6 +26,18 @@ const PRESET_MESSAGES = [
   'AUDIENCE Q&A START',
 ];
 
+const TARGET_LANGUAGES = [
+  'Spanish',
+  'French',
+  'German',
+  'Portuguese',
+  'Arabic',
+  'Chinese',
+  'Japanese',
+  'Korean',
+  'Italian',
+];
+
 export const MessageEditorModal: React.FC<MessageEditorModalProps> = ({
   isOpen,
   currentMessage,
@@ -37,6 +50,10 @@ export const MessageEditorModal: React.FC<MessageEditorModalProps> = ({
   const [flash, setFlash] = useState(currentMessage?.flash ?? false);
   const [urgent, setUrgent] = useState(currentMessage?.urgent ?? false);
   const [color, setColor] = useState(currentMessage?.color || '#f97316');
+  const [targetLanguage, setTargetLanguage] = useState('Spanish');
+  const [isAssisting, setIsAssisting] = useState(false);
+  const [assistNote, setAssistNote] = useState<string | null>(null);
+  const [assistError, setAssistError] = useState<string | null>(null);
 
   useEffect(() => {
     if (isOpen && currentMessage) {
@@ -45,9 +62,35 @@ export const MessageEditorModal: React.FC<MessageEditorModalProps> = ({
       setUrgent(currentMessage.urgent ?? false);
       setColor(currentMessage.color || '#f97316');
     }
+    if (isOpen) {
+      setAssistNote(null);
+      setAssistError(null);
+    }
   }, [isOpen, currentMessage]);
 
   if (!isOpen) return null;
+
+  const handleAssist = async (mode: 'polish' | 'translate') => {
+    if (!text.trim() || isAssisting) return;
+    setIsAssisting(true);
+    setAssistError(null);
+    setAssistNote(null);
+    try {
+      const res = await aiService.assistMessage({
+        text,
+        mode,
+        targetLanguage,
+      });
+      setText(res.text);
+      setUrgent(res.urgent);
+      setFlash(res.flash);
+      if (res.note) setAssistNote(res.note);
+    } catch (err) {
+      setAssistError(err instanceof Error ? err.message : 'Unable to rewrite stage message.');
+    } finally {
+      setIsAssisting(false);
+    }
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -95,6 +138,59 @@ export const MessageEditorModal: React.FC<MessageEditorModalProps> = ({
               autoFocus
               className="glass-input w-full px-3.5 py-2 rounded-xl text-sm font-mono uppercase tracking-wider focus:outline-hidden focus:border-cyan-400"
             />
+
+            {/* Stage Message Polish & Translate Controls */}
+            <div className="mt-2 flex items-center gap-2 flex-wrap">
+              <button
+                type="button"
+                disabled={!text.trim() || isAssisting}
+                onClick={() => handleAssist('polish')}
+                className="glass-btn glass-btn-subtle px-3 py-1 rounded-lg text-[11px] font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-45 whitespace-nowrap shrink-0"
+                title="Shorten rough notes into clear stage-monitor phrasing"
+              >
+                {isAssisting ? (
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                ) : (
+                  <Wand2 className="w-3 h-3 text-cyan-400" />
+                )}
+                <span>Polish for Stage</span>
+              </button>
+
+              <div className="flex items-center gap-1">
+                <select
+                  value={targetLanguage}
+                  onChange={(e) => setTargetLanguage(e.target.value)}
+                  className="glass-input rounded-lg px-2 py-1 text-[11px] focus:outline-hidden cursor-pointer"
+                >
+                  {TARGET_LANGUAGES.map((lang) => (
+                    <option key={lang} value={lang}>
+                      {lang}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={!text.trim() || isAssisting}
+                  onClick={() => handleAssist('translate')}
+                  className="glass-btn glass-btn-subtle px-2.5 py-1 rounded-lg text-[11px] font-medium flex items-center gap-1 cursor-pointer disabled:opacity-45 whitespace-nowrap shrink-0"
+                  title="Translate message for speaker"
+                >
+                  <Languages className="w-3 h-3 text-cyan-400" />
+                  <span>Translate</span>
+                </button>
+              </div>
+            </div>
+
+            {assistNote && (
+              <p className={`text-[11px] mt-1.5 ${isDark ? 'text-cyan-300/90' : 'text-cyan-700'}`}>
+                {assistNote}
+              </p>
+            )}
+            {assistError && (
+              <p className="text-[11px] mt-1.5 text-red-400">
+                {assistError}
+              </p>
+            )}
           </div>
 
           <div>

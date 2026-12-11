@@ -761,7 +761,7 @@ export const TimerEditorModal: React.FC<TimerEditorModalProps> = ({
           <div className={`border rounded-md p-2.5 space-y-1.5 ${sectionBoxCls}`}>
             <div className="flex items-center justify-between">
               <span className={labelCls}>Timer Automation (Scheduled Start)</span>
-              <span className="text-[10px] text-cyan-400 font-mono">24h (HH:MM:SS)</span>
+              <span className={`text-[10px] font-mono ${isDark ? 'text-cyan-400' : 'text-cyan-700'}`}>24h (HH:MM:SS)</span>
             </div>
             <div className="flex items-center gap-3 flex-wrap">
               <input
@@ -781,7 +781,9 @@ export const TimerEditorModal: React.FC<TimerEditorModalProps> = ({
                   type="checkbox"
                   checked={autoStart}
                   onChange={(e) => setAutoStart(e.target.checked)}
-                  className="w-3.5 h-3.5 rounded text-cyan-500 focus:ring-0 bg-[#161c28] border-neutral-700"
+                  className={`w-3.5 h-3.5 rounded text-cyan-500 focus:ring-0 accent-cyan-500 ${
+                    isDark ? 'bg-[#161c28] border-neutral-700' : 'bg-white border-slate-300'
+                  }`}
                 />
                 <span>Auto-start at scheduled time</span>
               </label>
@@ -917,7 +919,7 @@ export const TimerEditorModal: React.FC<TimerEditorModalProps> = ({
               {alert1Enabled && (
                 <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-white/5 flex-wrap">
                   <div className="flex items-center gap-1.5">
-                    <span className="text-[10px] text-neutral-400 font-mono">MM:SS</span>
+                    <span className={`text-[10px] font-mono ${isDark ? 'text-neutral-400' : 'text-slate-600'}`}>MM:SS</span>
                     <input
                       type="number"
                       min="0"
@@ -1024,7 +1026,7 @@ export const TimerEditorModal: React.FC<TimerEditorModalProps> = ({
               {alert2Enabled && (
                 <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-white/5 flex-wrap">
                   <div className="flex items-center gap-1.5">
-                    <span className="text-[10px] text-neutral-400 font-mono">MM:SS</span>
+                    <span className={`text-[10px] font-mono ${isDark ? 'text-neutral-400' : 'text-slate-600'}`}>MM:SS</span>
                     <input
                       type="number"
                       min="0"

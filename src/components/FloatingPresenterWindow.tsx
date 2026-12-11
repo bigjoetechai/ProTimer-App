@@ -20,6 +20,7 @@ import {
 import { MessageOverlay } from '../messages/MessageOverlay';
 import { formatClock, formatDate, formatSeconds } from '../utilities/timeFormatters';
 import {
+  BackgroundMedia,
   getElementOffsetTransform,
   getLogoLocationClasses,
   getTargetCanvasStyles,
@@ -417,19 +418,10 @@ export const FloatingPresenterWindow: React.FC<FloatingPresenterWindowProps> = (
           }`}
         >
           {activeBackgroundImageUrl && (
-            <img
+            <BackgroundMedia
               src={activeBackgroundImageUrl}
-              alt=""
-              decoding="sync"
-              draggable={false}
-              className={`absolute inset-0 w-full h-full pointer-events-none select-none z-0 ${
-                backgroundFit === 'contain' ? 'object-contain' : 'object-cover'
-              }`}
-              style={{
-                opacity: Math.min(1, Math.max(0, backgroundOpacity / 100)),
-                transform: 'translateZ(0)',
-                backfaceVisibility: 'hidden',
-              }}
+              fit={backgroundFit}
+              opacity={backgroundOpacity}
             />
           )}
 
@@ -653,7 +645,7 @@ export const FloatingPresenterWindow: React.FC<FloatingPresenterWindowProps> = (
         return (
           <div
             key="timer_list"
-            className="bg-black/65 border border-white/15 rounded-lg px-4 py-2.5 backdrop-blur-xs"
+            className="bg-black/80 border border-white/15 rounded-lg px-4 py-2.5"
             style={{
               maxWidth: vw(85),
               fontFamily: resolveFontFamily(timerListCfg?.font),
@@ -819,19 +811,10 @@ export const FloatingPresenterWindow: React.FC<FloatingPresenterWindowProps> = (
         }`}
       >
         {activeBackgroundImageUrl && (
-          <img
+          <BackgroundMedia
             src={activeBackgroundImageUrl}
-            alt=""
-            decoding="sync"
-            draggable={false}
-            className={`absolute inset-0 w-full h-full pointer-events-none select-none z-0 ${
-              backgroundFit === 'contain' ? 'object-contain' : 'object-cover'
-            }`}
-            style={{
-              opacity: Math.min(1, Math.max(0, backgroundOpacity / 100)),
-              transform: 'translateZ(0)',
-              backfaceVisibility: 'hidden',
-            }}
+            fit={backgroundFit}
+            opacity={backgroundOpacity}
           />
         )}
 

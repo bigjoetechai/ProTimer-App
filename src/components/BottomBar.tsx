@@ -253,7 +253,7 @@ export const BottomBar: React.FC<BottomBarProps> = ({
                   <button
                     type="button"
                     onClick={() => handleSaveInlineRename(list.id)}
-                    className="text-emerald-500 hover:text-emerald-400 p-0.5 cursor-pointer"
+                    className={`p-0.5 cursor-pointer ${isDark ? 'text-emerald-400 hover:text-emerald-300' : 'text-emerald-600 hover:text-emerald-700'}`}
                   >
                     <Check className="w-3 h-3" />
                   </button>
@@ -316,9 +316,13 @@ export const BottomBar: React.FC<BottomBarProps> = ({
                 {runningCount > 0 && (
                   <span 
                     title={`${runningCount} timer${runningCount > 1 ? 's' : ''} currently running in this list`}
-                    className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full text-[10px] font-mono bg-emerald-500/20 text-emerald-400 border border-emerald-500/40"
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full text-[10px] font-mono border ${
+                      isDark
+                        ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/40'
+                        : 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                    }`}
                   >
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
+                    <span className={`w-1.5 h-1.5 rounded-full animate-ping ${isDark ? 'bg-emerald-400' : 'bg-emerald-600'}`} />
                     <span>{runningCount}</span>
                   </span>
                 )}
@@ -327,9 +331,13 @@ export const BottomBar: React.FC<BottomBarProps> = ({
                 {isListFsActive && (
                   <span
                     title={`Fullscreen output is active for ${list.name}`}
-                    className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full text-[9px] font-mono bg-cyan-500/20 text-cyan-300 border border-cyan-500/40"
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full text-[9px] font-mono border ${
+                      isDark
+                        ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
+                        : 'bg-cyan-100 text-cyan-800 border-cyan-300'
+                    }`}
                   >
-                    <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse" />
+                    <span className={`w-1.5 h-1.5 rounded-full animate-pulse ${isDark ? 'bg-cyan-400' : 'bg-cyan-600'}`} />
                     <span>FS</span>
                   </span>
                 )}
@@ -340,15 +348,19 @@ export const BottomBar: React.FC<BottomBarProps> = ({
                     title={`NDI output is active for ${list.name}: ${listNdiSourceName}`}
                     className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full text-[9px] font-mono border ${
                       ndiStreamStatus?.multiActive && !effectiveActiveNdiByList[list.id]
-                        ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
-                        : 'bg-purple-500/20 text-purple-300 border-purple-500/40'
+                        ? isDark
+                          ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                          : 'bg-amber-100 text-amber-800 border-amber-300'
+                        : isDark
+                        ? 'bg-purple-500/20 text-purple-300 border-purple-500/40'
+                        : 'bg-purple-100 text-purple-800 border-purple-300'
                     }`}
                   >
                     <span
                       className={`w-1.5 h-1.5 rounded-full animate-pulse ${
                         ndiStreamStatus?.multiActive && !effectiveActiveNdiByList[list.id]
-                          ? 'bg-amber-400'
-                          : 'bg-purple-400'
+                          ? isDark ? 'bg-amber-400' : 'bg-amber-600'
+                          : isDark ? 'bg-purple-400' : 'bg-purple-600'
                       }`}
                     />
                     <span>NDI</span>
@@ -380,12 +392,14 @@ export const BottomBar: React.FC<BottomBarProps> = ({
                   isHistoryTabActive ? 'glass-btn-cyan-active' : ''
                 }`}
               >
-                <History className="w-3.5 h-3.5 text-cyan-400" />
+                <History className={`w-3.5 h-3.5 ${isHistoryTabActive ? 'text-white' : isDark ? 'text-cyan-400' : 'text-cyan-700'}`} />
                 <span>History</span>
                 {historyCount > 0 && (
                   <span
                     className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
-                      isDark
+                      isHistoryTabActive
+                        ? 'bg-white/20 text-white border border-white/30'
+                        : isDark
                         ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/30'
                         : 'bg-cyan-100 text-cyan-800 border border-cyan-300'
                     }`}
@@ -408,7 +422,7 @@ export const BottomBar: React.FC<BottomBarProps> = ({
                   : 'bg-emerald-50 border-emerald-300 text-emerald-800'
               }`}
             >
-              <Check className="w-3 h-3 text-emerald-400" />
+              <Check className={`w-3 h-3 ${isDark ? 'text-emerald-400' : 'text-emerald-600'}`} />
               <span>{tabCopyFeedback}</span>
             </span>
           )}
@@ -419,7 +433,7 @@ export const BottomBar: React.FC<BottomBarProps> = ({
               title="Open Lists Manager"
               className="glass-btn glass-btn-subtle px-3 py-1 text-[11px] rounded-full flex items-center gap-1.5 cursor-pointer"
             >
-              <FolderEdit className="w-3.5 h-3.5 text-cyan-400" />
+              <FolderEdit className={`w-3.5 h-3.5 ${isDark ? 'text-cyan-400' : 'text-cyan-700'}`} />
               <span className="hidden sm:inline">Manage Lists</span>
             </button>
           )}
@@ -565,7 +579,7 @@ export const BottomBar: React.FC<BottomBarProps> = ({
               {isGlobalLiveActive ? (
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-200 animate-pulse" />
               ) : (
-                <Globe className="w-3 h-3 text-emerald-400" />
+                <Globe className={`w-3 h-3 ${isDark ? 'text-emerald-400' : 'text-emerald-700'}`} />
               )}
               <span>Global Live</span>
             </button>
@@ -679,7 +693,7 @@ export const BottomBar: React.FC<BottomBarProps> = ({
                         }}
                       >
                         {!swatch.value && (
-                          <span className="text-[9px] font-bold text-neutral-400">×</span>
+                          <span className={`text-[9px] font-bold ${isDark ? 'text-neutral-400' : 'text-slate-700'}`}>×</span>
                         )}
                       </button>
                     );
@@ -784,7 +798,7 @@ export const BottomBar: React.FC<BottomBarProps> = ({
                 isDark ? 'hover:bg-[#1b2434] hover:text-white text-neutral-300' : 'hover:bg-slate-100 hover:text-slate-900 text-slate-700'
               }`}
             >
-              <Edit3 className="w-3.5 h-3.5 text-neutral-400" />
+              <Edit3 className={`w-3.5 h-3.5 ${isDark ? 'text-neutral-400' : 'text-slate-500'}`} />
               <span>Rename Tab</span>
             </button>
 
@@ -800,7 +814,7 @@ export const BottomBar: React.FC<BottomBarProps> = ({
                   isDark ? 'hover:bg-[#1b2434] hover:text-white text-neutral-300' : 'hover:bg-slate-100 hover:text-slate-900 text-slate-700'
                 }`}
               >
-                <FolderEdit className="w-3.5 h-3.5 text-cyan-400" />
+                <FolderEdit className={`w-3.5 h-3.5 ${isDark ? 'text-cyan-400' : 'text-cyan-700'}`} />
                 <span>Edit / Manage Tabs</span>
               </button>
             )}
@@ -816,7 +830,7 @@ export const BottomBar: React.FC<BottomBarProps> = ({
                   isDark ? 'hover:bg-[#1b2434] hover:text-white text-neutral-300' : 'hover:bg-slate-100 hover:text-slate-900 text-slate-700'
                 }`}
               >
-                <Copy className="w-3.5 h-3.5 text-neutral-400" />
+                <Copy className={`w-3.5 h-3.5 ${isDark ? 'text-neutral-400' : 'text-slate-500'}`} />
                 <span>Duplicate List</span>
               </button>
             )}
@@ -832,7 +846,7 @@ export const BottomBar: React.FC<BottomBarProps> = ({
                   isDark ? 'hover:bg-[#1b2434] hover:text-cyan-300 text-neutral-300' : 'hover:bg-slate-100 hover:text-cyan-700 text-slate-700'
                 }`}
               >
-                <BookmarkPlus className="w-3.5 h-3.5 text-cyan-400" />
+                <BookmarkPlus className={`w-3.5 h-3.5 ${isDark ? 'text-cyan-400' : 'text-cyan-700'}`} />
                 <span>Save Tab as Template...</span>
               </button>
             )}
@@ -848,7 +862,7 @@ export const BottomBar: React.FC<BottomBarProps> = ({
                   isDark ? 'hover:bg-[#1b2434] hover:text-cyan-400 text-neutral-300' : 'hover:bg-slate-100 hover:text-cyan-700 text-slate-700'
                 }`}
               >
-                <Download className="w-3.5 h-3.5 text-cyan-500" />
+                <Download className={`w-3.5 h-3.5 ${isDark ? 'text-cyan-400' : 'text-cyan-700'}`} />
                 <span>Export List (.json)</span>
               </button>
             )}
@@ -866,7 +880,7 @@ export const BottomBar: React.FC<BottomBarProps> = ({
                     isDark ? 'hover:bg-[#1b2434] hover:text-white text-neutral-300' : 'hover:bg-slate-100 hover:text-slate-900 text-slate-700'
                   }`}
                 >
-                  <ArrowLeft className="w-3.5 h-3.5 text-neutral-400" />
+                  <ArrowLeft className={`w-3.5 h-3.5 ${isDark ? 'text-neutral-400' : 'text-slate-500'}`} />
                   <span>Move Left</span>
                 </button>
                 <button
@@ -879,7 +893,7 @@ export const BottomBar: React.FC<BottomBarProps> = ({
                     isDark ? 'hover:bg-[#1b2434] hover:text-white text-neutral-300' : 'hover:bg-slate-100 hover:text-slate-900 text-slate-700'
                   }`}
                 >
-                  <ArrowRight className="w-3.5 h-3.5 text-neutral-400" />
+                  <ArrowRight className={`w-3.5 h-3.5 ${isDark ? 'text-neutral-400' : 'text-slate-500'}`} />
                   <span>Move Right</span>
                 </button>
               </>

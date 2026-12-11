@@ -88,6 +88,49 @@ export function parseTimeToSeconds(timeStr: string): number {
 }
 
 /**
+ * Parses flexible inline duration strings (e.g., "00:15:00", "15:00", "5m", "90s", "1h30m", or plain minutes "10")
+ * Returns null if the input cannot be parsed cleanly or results in <= 0 seconds.
+ */
+export function parseDurationInput(raw: string): number | null {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+
+  // Colon-separated: HH:MM:SS or MM:SS
+  if (trimmed.includes(':')) {
+    const parts = trimmed.split(':');
+    if (parts.length < 2 || parts.length > 3) return null;
+    const nums = parts.map((p) => Number(p.trim()));
+    if (nums.some((n) => !Number.isFinite(n) || n < 0)) return null;
+    const total =
+      nums.length === 3
+        ? Math.round(nums[0] * 3600 + nums[1] * 60 + nums[2])
+        : Math.round(nums[0] * 60 + nums[1]);
+    return total > 0 ? total : null;
+  }
+
+  // Unit shorthand: e.g. "1h 30m 15s", "5m", "90s", "1.5m"
+  if (/[hms]/.test(trimmed)) {
+    const compact = trimmed.replace(/\s+/g, '');
+    const match = compact.match(/^(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?(?:(\d+(?:\.\d+)?)s)?$/);
+    if (!match || (!match[1] && !match[2] && !match[3])) return null;
+    const h = match[1] ? parseFloat(match[1]) : 0;
+    const m = match[2] ? parseFloat(match[2]) : 0;
+    const s = match[3] ? parseFloat(match[3]) : 0;
+    const total = Math.round(h * 3600 + m * 60 + s);
+    return total > 0 ? total : null;
+  }
+
+  // Plain number -> interpret as minutes (matching parseTimeToSeconds)
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const mins = parseFloat(trimmed);
+    const total = Math.round(mins * 60);
+    return total > 0 ? total : null;
+  }
+
+  return null;
+}
+
+/**
  * Formats current Date into HH:MM:SS or HH:MM respecting Clock Options in Preferences.
  */
 export function formatClock(

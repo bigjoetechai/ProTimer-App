@@ -243,6 +243,19 @@ export interface ElectronAPI {
     lanPort: number;
   }>;
   getSystemFonts?: () => Promise<string[]>;
+  saveBackgroundMedia?: (
+    file: File,
+    listId?: string
+  ) => Promise<{
+    success: boolean;
+    url?: string;
+    fileName?: string;
+    mediaType?: 'image' | 'video';
+    mimeType?: string;
+    fallbackToHttp?: boolean;
+    error?: string;
+  }>;
+  deleteBackgroundMedia?: (mediaUrl: string) => Promise<boolean>;
 
   // Auto-Updater (GitHub Releases via electron-updater + GitHub Releases API fallback)
   checkForUpdates?: () => Promise<UpdateStatusInfo>;

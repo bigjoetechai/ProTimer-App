@@ -17,6 +17,7 @@ import {
 } from '../types';
 import { formatClock, formatDate, formatSeconds } from '../utilities/timeFormatters';
 import {
+  BackgroundMedia,
   getElementOffsetTransform,
   getLogoLocationClasses,
   getTargetCanvasStyles,
@@ -327,21 +328,12 @@ export const MultiFullscreenDisplay: React.FC<MultiFullscreenDisplayProps> = ({
                   : mtExtras?.bgKeyColor || '#000000',
               }}
             >
-              {/* Independent Per-List Background Image (pure black when none or removed) */}
+              {/* Independent Per-List Background Image/Video (pure black when none or removed) */}
               {listBackgroundUrl && (
-                <img
+                <BackgroundMedia
                   src={listBackgroundUrl}
-                  alt=""
-                  decoding="sync"
-                  draggable={false}
-                  className={`absolute inset-0 w-full h-full pointer-events-none select-none z-0 ${
-                    backgroundFit === 'contain' ? 'object-contain' : 'object-cover'
-                  }`}
-                  style={{
-                    opacity: Math.min(1, Math.max(0, backgroundOpacity / 100)),
-                    transform: 'translateZ(0)',
-                    backfaceVisibility: 'hidden',
-                  }}
+                  fit={backgroundFit}
+                  opacity={backgroundOpacity}
                 />
               )}
 
