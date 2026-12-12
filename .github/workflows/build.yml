@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: protimer-release-${{ github.ref }}
+  group: protimer-release-${{ github.repository }}
   cancel-in-progress: true
 
 permissions:
@@ -28,6 +28,7 @@ jobs:
       tag: ${{ steps.pkg.outputs.tag }}
       release_notes_file: ${{ steps.pkg.outputs.release_notes_file }}
       prerelease: ${{ steps.pkg.outputs.prerelease }}
+      build_ref: ${{ steps.pkg.outputs.build_ref }}
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -39,6 +40,7 @@ jobs:
         shell: bash
         env:
           RELEASE_EVENT_TAG: ${{ github.event.release.tag_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           PKG_VER=$(node -p "require('./package.json').version")
           RAW_TAG=""
@@ -50,7 +52,7 @@ jobs:
 
           if [[ -n "${RAW_TAG}" ]]; then
             TAG_NAME="${RAW_TAG}"
-            # Strip leading 'v' so release tags like v3.0.2 always stamp 3.0.2 into installers & latest*.yml
+            # Strip leading 'v' so release tags like v3.5.1 always stamp 3.5.1 into installers & latest*.yml
             TAG_VER="${TAG_NAME#v}"
             if [[ "${TAG_VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
               RESOLVED_VER="${TAG_VER}"
@@ -60,6 +62,19 @@ jobs:
           else
             RESOLVED_VER="${PKG_VER}"
             TAG_NAME="v${PKG_VER}"
+          fi
+
+          BUILD_REF="${GITHUB_SHA}"
+          if [[ "${GITHUB_EVENT_NAME}" == "release" && -n "${DEFAULT_BRANCH}" ]]; then
+            git fetch origin "${DEFAULT_BRANCH}" --quiet || true
+            MAIN_SHA=$(git rev-parse "origin/${DEFAULT_BRANCH}" 2>/dev/null || echo "")
+            if [[ -n "${MAIN_SHA}" && "${MAIN_SHA}" != "${GITHUB_SHA}" ]]; then
+              MAIN_PKG_VER=$(git show "${MAIN_SHA}:package.json" 2>/dev/null | node -e "const d=require('fs').readFileSync(0,'utf8'); try{console.log(JSON.parse(d).version||'')}catch{}" || echo "")
+              if [[ "${PKG_VER}" != "${RESOLVED_VER}" && "${MAIN_PKG_VER}" == "${RESOLVED_VER}" ]]; then
+                echo "::warning::Release tag ${TAG_NAME} pointed to older commit ${GITHUB_SHA:0:7} (v${PKG_VER}), while ${DEFAULT_BRANCH} (${MAIN_SHA:0:7}) has v${MAIN_PKG_VER}. Building from ${DEFAULT_BRANCH} (${MAIN_SHA:0:7}) so new features are included."
+                BUILD_REF="${MAIN_SHA}"
+              fi
+            fi
           fi
 
           SAFE_TAG=$(echo "${TAG_NAME}" | sed 's/[^A-Za-z0-9._-]/_/g')
@@ -74,7 +89,8 @@ jobs:
           echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
           echo "release_notes_file=${RELEASE_NOTES_FILE}" >> "$GITHUB_OUTPUT"
           echo "prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
-          echo "Resolved Release Tag: ${TAG_NAME} (version ${RESOLVED_VER}, notes ${RELEASE_NOTES_FILE}, prerelease=${IS_PRERELEASE}, repo ${GITHUB_REPOSITORY})"
+          echo "build_ref=${BUILD_REF}" >> "$GITHUB_OUTPUT"
+          echo "Resolved Release Tag: ${TAG_NAME} (version ${RESOLVED_VER}, build_ref ${BUILD_REF}, notes ${RELEASE_NOTES_FILE}, prerelease=${IS_PRERELEASE}, repo ${GITHUB_REPOSITORY})"
 
   build-windows:
     name: Build Windows (x64)
@@ -84,6 +100,7 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
         with:
+          ref: ${{ needs.prepare.outputs.build_ref }}
           fetch-depth: 0
 
       - name: Setup Node.js 20
@@ -158,6 +175,7 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
         with:
+          ref: ${{ needs.prepare.outputs.build_ref }}
           fetch-depth: 0
 
       - name: Setup Node.js 20
@@ -237,6 +255,7 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
         with:
+          ref: ${{ needs.prepare.outputs.build_ref }}
           fetch-depth: 0
 
       - name: Setup Node.js 20
@@ -303,13 +322,14 @@ jobs:
             release/latest-linux.yml
 
   publish-release:
-    name: Publish GitHub Release & Sync Docs (Windows, macOS & Linux)
+    name: Publish GitHub Release (Windows, macOS & Linux)
     needs: [prepare, build-windows, build-macos, build-linux]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
         with:
+          ref: ${{ needs.prepare.outputs.build_ref }}
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -317,18 +337,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 20
-
-      - name: Checkout Default Branch for Release Docs Sync
-        shell: bash
-        env:
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          TARGET_SHA: ${{ github.sha }}
-        run: |
-          git fetch origin "${DEFAULT_BRANCH}" --tags
-          git checkout -B "${DEFAULT_BRANCH}" "origin/${DEFAULT_BRANCH}"
-          if [ ! -f scripts/generate-release-docs.cjs ]; then
-            git checkout "${TARGET_SHA}" -- scripts/generate-release-docs.cjs
-          fi
 
       - name: Download All Platform Build Artifacts
         uses: actions/download-artifact@v4
@@ -344,13 +352,13 @@ jobs:
           test -f release-assets/latest-mac.yml
           test -f release-assets/latest-linux.yml
 
-      - name: Generate RELEASE_NOTES & README.md
+      - name: Generate Release Notes for GitHub Release
         shell: bash
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           RELEASE_NOTES_FILE: ${{ needs.prepare.outputs.release_notes_file }}
-          TARGET_SHA: ${{ github.sha }}
+          TARGET_SHA: ${{ needs.prepare.outputs.build_ref }}
         run: |
           node scripts/generate-release-docs.cjs \
             --version "${RELEASE_VERSION}" \
@@ -359,7 +367,6 @@ jobs:
             --assets-dir release-assets \
             --target-ref "${TARGET_SHA}"
           test -f "${RELEASE_NOTES_FILE}"
-          test -f README.md
           cp "${RELEASE_NOTES_FILE}" "release-assets/${RELEASE_NOTES_FILE}"
 
       - name: Publish All Distributions & Release Notes to GitHub Releases
@@ -377,23 +384,3 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Commit & Push Generated RELEASE_NOTES & README.md to Repository
-        shell: bash
-        env:
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
-          RELEASE_NOTES_FILE: ${{ needs.prepare.outputs.release_notes_file }}
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add README.md "${RELEASE_NOTES_FILE}"
-          if git diff --cached --quiet; then
-            echo "README.md and ${RELEASE_NOTES_FILE} are already up to date."
-            exit 0
-          fi
-          git commit -m "docs(release): auto-generate ${RELEASE_NOTES_FILE} and README.md for ${RELEASE_TAG} [skip ci]"
-          if ! git push origin "HEAD:${DEFAULT_BRANCH}"; then
-            echo "Initial push failed; rebasing onto origin/${DEFAULT_BRANCH} and retrying..."
-            git pull --rebase origin "${DEFAULT_BRANCH}"
-            git push origin "HEAD:${DEFAULT_BRANCH}" || echo "::warning::Could not push docs directly to ${DEFAULT_BRANCH} (check branch protection rules). Release notes were still attached to the GitHub Release."
-          fi

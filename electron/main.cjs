@@ -4,7 +4,7 @@
  * Application Identity:
  * - Application Name: ProTimer
  * - Application ID: com.protimer.desktop
- * - Version: 3.5.0 (read dynamically from package.json)
+ * - Version: 3.5.1 (read dynamically from package.json)
  *
  * Implements:
  * 1. Single-Instance Lock & Windows Application User Model ID (`com.protimer.desktop`).
@@ -1743,8 +1743,12 @@ function startEmbeddedProductionServer() {
         const ext = path.extname(filePath).toLowerCase();
         const contentType = MIME_TYPES[ext] || 'application/octet-stream';
         const content = fs.readFileSync(filePath);
+        const isHashedAsset = decodedPathname.startsWith('/assets/') && ext !== '.html';
         res.writeHead(200, {
           'Content-Type': contentType,
+          'Cache-Control': isHashedAsset
+            ? 'public, max-age=31536000, immutable'
+            : 'no-store, no-cache, must-revalidate',
           'X-Content-Type-Options': 'nosniff',
           'Referrer-Policy': 'strict-origin-when-cross-origin',
         });
@@ -4108,6 +4112,7 @@ app.whenReady().then(async () => {
       'window-management',
       'clipboard-read',
       'clipboard-sanitized-write',
+      'media',
     ]);
     if (session && session.defaultSession) {
       session.defaultSession.setPermissionCheckHandler((_webContents, permission) => {
@@ -4119,6 +4124,36 @@ app.whenReady().then(async () => {
     }
   } catch {
     // Ignore permission handler errors
+  }
+
+  // Flush Chromium HTTP & bytecode caches whenever the installed version changes
+  // so an updated build can never render a cached index.html/bundle from an older release.
+  try {
+    const versionStampFile = path.join(app.getPath('userData'), 'last-app-version.txt');
+    let previousVersion = '';
+    try {
+      if (fs.existsSync(versionStampFile)) {
+        previousVersion = fs.readFileSync(versionStampFile, 'utf8').trim();
+      }
+    } catch {
+      previousVersion = '';
+    }
+    if (previousVersion !== APP_VERSION) {
+      if (session && session.defaultSession) {
+        await session.defaultSession.clearCache().catch(() => {});
+        if (typeof session.defaultSession.clearCodeCaches === 'function') {
+          await session.defaultSession.clearCodeCaches({}).catch(() => {});
+        }
+      }
+      try {
+        fs.mkdirSync(path.dirname(versionStampFile), { recursive: true });
+        fs.writeFileSync(versionStampFile, `${APP_VERSION}\n`, 'utf8');
+      } catch {
+        // Ignore stamp write errors
+      }
+    }
+  } catch {
+    // Ignore cache flush errors
   }
 
   startDisplayPowerSaveBlocker();
