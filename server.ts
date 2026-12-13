@@ -87,6 +87,18 @@ export async function startExpressServer(
 
   const app = express();
   const server = http.createServer(app);
+  server.keepAliveTimeout = 15000;
+  server.headersTimeout = 20000;
+  server.requestTimeout = 30000;
+  server.on('clientError', (_err, socket) => {
+    try {
+      if (socket && socket.writable) {
+        socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+      }
+    } catch {
+      // Ignore malformed/aborted client disconnects
+    }
+  });
 
   // Security headers + Cloud Run Global Live Relay (strict origin-validated CORS, no wildcard on auth endpoints)
   app.disable('x-powered-by');
@@ -120,7 +132,9 @@ export async function startExpressServer(
       }
       next();
     } catch (err) {
-      next(err);
+      if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+        next(err);
+      }
     }
   });
 
@@ -158,6 +172,18 @@ export async function startExpressServer(
       }
     });
   }
+
+  // Final Express error handler so malformed requests or aborted sockets never crash the server
+  app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    console.warn('[Server] Contained request error:', err?.message || err);
+    try {
+      if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+        res.status(500).json({ success: false, error: 'Internal server error' });
+      }
+    } catch {
+      // Ignore write-after-close
+    }
+  });
 
   return new Promise((resolve, reject) => {
     const tryListen = (portToTry: number) => {
@@ -197,9 +223,18 @@ export async function startExpressServer(
 // Auto-start when executed directly via `tsx server.ts` or `node server.ts` (not when imported by Electron main.cjs)
 const isRunningInElectronMain = Boolean((process as any).versions?.electron);
 if (!isRunningInElectronMain) {
+  // Contain transient ECONNRESET/EPIPE/stream errors from dropped LAN/NDI clients over 24h+ runs
+  process.on('uncaughtException', (err) => {
+    console.error('[Server] Uncaught exception (contained):', err?.stack || err?.message || err);
+  });
+  process.on('unhandledRejection', (reason) => {
+    console.warn('[Server] Unhandled rejection (contained):', reason);
+  });
+
   startExpressServer().catch((err) => {
     console.error('Failed to start ProTimer server:', err);
     process.exit(1);
   });
 }
+
 

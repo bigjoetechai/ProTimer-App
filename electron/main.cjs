@@ -4,7 +4,7 @@
  * Application Identity:
  * - Application Name: ProTimer
  * - Application ID: com.protimer.desktop
- * - Version: 3.5.1 (read dynamically from package.json)
+ * - Version: 3.5.2 (read dynamically from package.json)
  *
  * Implements:
  * 1. Single-Instance Lock & Windows Application User Model ID (`com.protimer.desktop`).
@@ -71,6 +71,15 @@ if (process.platform === 'win32') {
   app.setAppUserModelId(APP_ID);
 }
 
+// Guard against transient socket/stream errors (e.g. ECONNRESET/EPIPE from dropped LAN/NDI clients)
+// so the Electron main process stays rock-solid across 24+ hour continuous productions.
+process.on('uncaughtException', (err) => {
+  console.error('[MainProcess] Uncaught exception (contained):', err && (err.stack || err.message || err));
+});
+process.on('unhandledRejection', (reason) => {
+  console.warn('[MainProcess] Unhandled rejection (contained):', reason);
+});
+
 // Prevent Chromium from throttling timers, animations, or hidden/occluded display windows
 // during multi-hour live church & broadcast events.
 try {
@@ -81,6 +90,8 @@ try {
   app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
   // Allows Chromium to always recover/restart the GPU compositor after long-running DXGI/TDR resets
   app.commandLine.appendSwitch('disable-gpu-process-crash-limit');
+  // Provide generous V8 heap headroom for multi-day broadcast operation without OOM restarts
+  app.commandLine.appendSwitch('js-flags', '--max-old-space-size=4096');
 } catch {
   // Ignore if commandLine switches cannot be appended
 }
@@ -334,6 +345,19 @@ function startElectronNdiOffscreenCapture() {
 
 function decodeDataUrlAndSendToNdi(dataUrl, targetSourceName = null) {
   if (!dataUrl || typeof dataUrl !== 'string' || !nativeImage) return;
+  // Skip expensive C++ nativeImage decoding & 4-8MB bitmap allocation if NDI runtime DLL
+  // is not loaded or no native NDI senders are currently active.
+  if (
+    !ndiNativeBridge ||
+    !ndiNativeBridge.ndiLib ||
+    !Array.isArray(ndiNativeBridge.activeSourceNames) ||
+    ndiNativeBridge.activeSourceNames.length === 0
+  ) {
+    return;
+  }
+  if (targetSourceName && !ndiNativeBridge.activeSourceNames.includes(targetSourceName)) {
+    return;
+  }
   try {
     const img = nativeImage.createFromDataURL(dataUrl);
     if (!img || img.isEmpty()) return;
@@ -435,8 +459,16 @@ function broadcastSse(data, options = {}) {
   }
 }
 
-// Keepalive ping every 25s to detect and prune half-open/stalled Wi-Fi SSE sockets
+// Keepalive ping every 25s to detect and prune half-open/stalled Wi-Fi SSE sockets & expired PIN failure windows
 let embeddedSseKeepaliveTimer = setInterval(() => {
+  const now = Date.now();
+  if (embeddedPinFailures.size > 0) {
+    for (const [ip, entry] of embeddedPinFailures.entries()) {
+      if (!entry || now > entry.resetAt) {
+        embeddedPinFailures.delete(ip);
+      }
+    }
+  }
   if (sseClients.size === 0) return;
   for (const client of Array.from(sseClients)) {
     if (isResponseStale(client) || (client.writableLength || 0) > EVICT_SOCKET_BACKPRESSURE_BYTES) {
@@ -499,6 +531,11 @@ function isEmbeddedPinRateLimited(clientIp) {
 
 function recordEmbeddedPinFailure(clientIp) {
   const now = Date.now();
+  if (embeddedPinFailures.size > 256) {
+    for (const [ip, rec] of embeddedPinFailures.entries()) {
+      if (now > rec.resetAt) embeddedPinFailures.delete(ip);
+    }
+  }
   const entry = embeddedPinFailures.get(clientIp);
   if (!entry || now > entry.resetAt) {
     embeddedPinFailures.set(clientIp, { count: 1, resetAt: now + EMBEDDED_PIN_WINDOW_MS });
@@ -520,58 +557,84 @@ function handleEmbeddedLanApi(req, res) {
 
   const readBody = (maxBytes = EMBEDDED_MAX_BODY_BYTES) =>
     new Promise((resolve) => {
-      let data = '';
+      const chunks = [];
       let receivedBytes = 0;
-      let aborted = false;
+      let settled = false;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        chunks.length = 0;
+        resolve(value);
+      };
       req.on('data', (chunk) => {
-        if (aborted) return;
-        receivedBytes += typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length;
+        if (settled) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        receivedBytes += buf.length;
         if (receivedBytes > maxBytes) {
-          aborted = true;
-          resolve({ __payloadTooLarge: true });
+          finish({ __payloadTooLarge: true });
           try {
-            req.destroy();
+            req.resume();
           } catch {
             // ignore
           }
           return;
         }
-        data += chunk;
+        chunks.push(buf);
       });
       req.on('end', () => {
-        if (aborted) return;
+        if (settled) return;
+        if (chunks.length === 0) {
+          finish({});
+          return;
+        }
         try {
-          resolve(data ? JSON.parse(data) : {});
+          const raw = Buffer.concat(chunks, receivedBytes).toString('utf8');
+          finish(raw ? JSON.parse(raw) : {});
         } catch {
-          resolve({});
+          finish({});
         }
       });
-      req.on('error', () => {
-        if (!aborted) resolve({});
+      req.on('aborted', () => finish({ __aborted: true }));
+      req.on('close', () => {
+        if (!settled && !req.complete) {
+          finish({ __aborted: true });
+        }
       });
+      req.on('error', () => finish({}));
     });
 
   const sendJson = (statusCode, payload) => {
-    res.writeHead(statusCode, {
-      'Content-Type': 'application/json',
-      'X-Content-Type-Options': 'nosniff',
-      'Cache-Control': 'no-store',
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, HEAD, POST, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization, Range, X-ProTimer-Console, X-File-Name, X-List-Id',
-      'Access-Control-Expose-Headers': 'Accept-Ranges, Content-Range, Content-Length',
-    });
-    res.end(JSON.stringify(payload));
+    try {
+      if (res.headersSent || res.writableEnded || res.destroyed) return;
+      res.writeHead(statusCode, {
+        'Content-Type': 'application/json',
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'no-store',
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, HEAD, POST, DELETE, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization, Range, X-ProTimer-Console, X-File-Name, X-List-Id',
+        'Access-Control-Expose-Headers': 'Accept-Ranges, Content-Range, Content-Length',
+      });
+      res.end(JSON.stringify(payload));
+    } catch {
+      // Ignore write-after-close on aborted client sockets
+    }
   };
 
   if (method === 'OPTIONS') {
-    res.writeHead(204, {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, HEAD, POST, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization, Range, X-ProTimer-Console, X-File-Name, X-List-Id',
-      'Access-Control-Expose-Headers': 'Accept-Ranges, Content-Range, Content-Length',
-    });
-    res.end();
+    try {
+      if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+        res.writeHead(204, {
+          'Access-Control-Allow-Origin': '*',
+          'Access-Control-Allow-Methods': 'GET, HEAD, POST, DELETE, OPTIONS',
+          'Access-Control-Allow-Headers': 'Content-Type, Authorization, Range, X-ProTimer-Console, X-File-Name, X-List-Id',
+          'Access-Control-Expose-Headers': 'Accept-Ranges, Content-Range, Content-Length',
+        });
+        res.end();
+      }
+    } catch {
+      // ignore
+    }
     return true;
   }
 
@@ -697,6 +760,8 @@ function handleEmbeddedLanApi(req, res) {
         pin: lanState.accessPin,
         pinRequired: lanState.pinRequired,
       });
+    }).catch(() => {
+      sendJson(500, { success: false, error: 'Failed to update PIN' });
     });
     return true;
   }
@@ -736,6 +801,8 @@ function handleEmbeddedLanApi(req, res) {
             'Invalid Access PIN. Please verify the Access PIN for this list on the ProTimer console.',
         });
       }
+    }).catch(() => {
+      sendJson(500, { valid: false, error: 'Failed to verify PIN' });
     });
     return true;
   }
@@ -823,6 +890,19 @@ function handleEmbeddedLanApi(req, res) {
             if (!incoming.preferences.logoImageDataUrl && prev.preferences.logoImageDataUrl) {
               incoming.preferences.logoImageDataUrl = prev.preferences.logoImageDataUrl;
             }
+          } else if (!incoming.preferences && prev?.preferences) {
+            incoming.preferences = prev.preferences;
+          }
+
+          // Preserve heavy collections when omitted on lightweight 5Hz running ticks
+          if (incoming.fullLists === undefined && prev?.fullLists !== undefined) {
+            incoming.fullLists = prev.fullLists;
+          }
+          if (incoming.allTimers === undefined && prev?.allTimers !== undefined) {
+            incoming.allTimers = prev.allTimers;
+          }
+          if (incoming.runLogs === undefined && prev?.runLogs !== undefined) {
+            incoming.runLogs = prev.runLogs;
           }
 
           lanState.masterState = incoming;
@@ -874,6 +954,8 @@ function handleEmbeddedLanApi(req, res) {
         }
       }
       sendJson(200, { success: true });
+    }).catch(() => {
+      sendJson(500, { success: false, error: 'Failed to process LAN state update' });
     });
     return true;
   }
@@ -1002,6 +1084,8 @@ function handleEmbeddedLanApi(req, res) {
         command: commandEntry,
       });
       sendJson(200, { success: true, commandId: commandEntry.id });
+    }).catch(() => {
+      sendJson(500, { success: false, error: 'Failed to dispatch LAN command' });
     });
     return true;
   }
@@ -1159,6 +1243,8 @@ function handleEmbeddedLanApi(req, res) {
         ndiStream: lanState.ndiStream,
         nativeNdi: nativeDiagnostics,
       });
+    }).catch(() => {
+      sendJson(500, { success: false, error: 'Failed to update NDI config' });
     });
     return true;
   }
@@ -1229,15 +1315,30 @@ function handleEmbeddedLanApi(req, res) {
             }
           }
 
-          // 2. Process primary / Multi Output frame
+          // 2. Process primary / Multi Output frame (supports primaryListId pointer to avoid duplicate base64 payloads)
           const isPrimaryAuthorized =
             authorizedSources.size === 0 || authorizedSources.has(primarySourceName);
-          if (typeof dataUrl === 'string' && dataUrl.startsWith('data:image/')) {
-            lanState.ndiStream.lastFrameDataUrl = dataUrl;
+          const primaryListEntry =
+            typeof body.primaryListId === 'string' &&
+            body.perListFrames &&
+            typeof body.perListFrames === 'object'
+              ? body.perListFrames[body.primaryListId]
+              : null;
+          const resolvedPrimaryDataUrl =
+            typeof dataUrl === 'string' && dataUrl.startsWith('data:image/')
+              ? dataUrl
+              : primaryListEntry &&
+                typeof primaryListEntry.frameDataUrl === 'string' &&
+                primaryListEntry.frameDataUrl.startsWith('data:image/')
+              ? primaryListEntry.frameDataUrl
+              : null;
+
+          if (resolvedPrimaryDataUrl) {
+            lanState.ndiStream.lastFrameDataUrl = resolvedPrimaryDataUrl;
             updatedAnyFrame = true;
-            pushFrameToEmbeddedNdiClients(dataUrl, null);
+            pushFrameToEmbeddedNdiClients(resolvedPrimaryDataUrl, null);
             if (primarySourceName && isPrimaryAuthorized && !sentSourcesInBatch.has(primarySourceName)) {
-              decodeDataUrlAndSendToNdi(dataUrl, primarySourceName);
+              decodeDataUrlAndSendToNdi(resolvedPrimaryDataUrl, primarySourceName);
               sentSourcesInBatch.add(primarySourceName);
             }
           }
@@ -1298,20 +1399,30 @@ function handleEmbeddedLanApi(req, res) {
       return true;
     }
     const commaIdx = chosenDataUrl.indexOf(',');
+    if (commaIdx < 0) {
+      sendJson(404, { error: 'Invalid cached NDI frame format' });
+      return true;
+    }
     const headerPart = chosenDataUrl.slice(0, commaIdx);
     const base64Part = chosenDataUrl.slice(commaIdx + 1);
     const mimeMatch = headerPart.match(/^data:([^;]+);base64$/);
     const contentType = mimeMatch ? mimeMatch[1] : 'image/png';
     const buffer = Buffer.from(base64Part, 'base64');
 
-    res.writeHead(200, {
-      'Content-Type': contentType,
-      'Content-Length': buffer.length,
-      'Cache-Control': 'no-store, no-cache, must-revalidate',
-      'Access-Control-Allow-Origin': '*',
-      'X-NDI-Source-Name': chosenSourceName,
-    });
-    res.end(buffer);
+    try {
+      if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+        res.writeHead(200, {
+          'Content-Type': contentType,
+          'Content-Length': buffer.length,
+          'Cache-Control': 'no-store, no-cache, must-revalidate',
+          'Access-Control-Allow-Origin': '*',
+          'X-NDI-Source-Name': chosenSourceName,
+        });
+        res.end(buffer);
+      }
+    } catch {
+      // Ignore write-after-close
+    }
     return true;
   }
 
@@ -1754,8 +1865,25 @@ function startEmbeddedProductionServer() {
         });
         res.end(content);
       } catch {
-        res.writeHead(500, { 'Content-Type': 'text/plain', 'X-Content-Type-Options': 'nosniff' });
-        res.end('Internal Server Error');
+        if (!res.headersSent) {
+          res.writeHead(500, { 'Content-Type': 'text/plain', 'X-Content-Type-Options': 'nosniff' });
+        }
+        if (!res.writableEnded) {
+          res.end('Internal Server Error');
+        }
+      }
+    });
+
+    server.keepAliveTimeout = 15000;
+    server.headersTimeout = 20000;
+    server.requestTimeout = 30000;
+    server.on('clientError', (_err, socket) => {
+      try {
+        if (socket && socket.writable) {
+          socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+        }
+      } catch {
+        // Ignore malformed client disconnect
       }
     });
 
@@ -2266,18 +2394,25 @@ function attachWindowRecovery(win, label, getReloadUrl, options = {}) {
   if (!win || win.isDestroyed()) return;
   let crashTimestamps = [];
   let unresponsiveTimer = null;
+  let reloadTimer = null;
+  const isMainConsole = Boolean(options.isMainConsole);
 
   const attemptSafeReload = (reason) => {
     if (!win || win.isDestroyed()) return;
     const now = Date.now();
-    crashTimestamps = crashTimestamps.filter((t) => now - t < 60000);
+    crashTimestamps = crashTimestamps.filter((t) => now - t < 120000);
     if (crashTimestamps.length >= 5) {
       console.error(`[Recovery] ${label} hit crash circuit-breaker (${reason}); skipping auto-reload.`);
       return;
     }
     crashTimestamps.push(now);
     console.warn(`[Recovery] Auto-recovering ${label} after ${reason}...`);
-    setTimeout(() => {
+    if (reloadTimer) {
+      clearTimeout(reloadTimer);
+      reloadTimer = null;
+    }
+    reloadTimer = setTimeout(() => {
+      reloadTimer = null;
       if (!win || win.isDestroyed()) return;
       try {
         const targetUrl = typeof getReloadUrl === 'function' ? getReloadUrl() : null;
@@ -2302,7 +2437,7 @@ function attachWindowRecovery(win, label, getReloadUrl, options = {}) {
       } catch (err) {
         console.warn(`[Recovery] Reload failed for ${label}:`, err && err.message);
       }
-    }, 350);
+    }, 500);
   };
 
   win.webContents.on('render-process-gone', (_event, details) => {
@@ -2312,20 +2447,46 @@ function attachWindowRecovery(win, label, getReloadUrl, options = {}) {
   });
 
   win.webContents.on('did-fail-load', (_event, errorCode, _errorDescription, _validatedURL, isMainFrame) => {
-    // Ignore benign navigation cancellations (-3 ERR_ABORTED)
-    if (!isMainFrame || errorCode === -3) return;
+    // Ignore benign cancellations (-3 ERR_ABORTED) and transient network switches (-21 ERR_NETWORK_CHANGED)
+    if (!isMainFrame || errorCode === -3 || errorCode === -21) return;
     attemptSafeReload(`did-fail-load:${errorCode}`);
   });
 
   win.on('unresponsive', () => {
     if (unresponsiveTimer) clearTimeout(unresponsiveTimer);
-    console.warn(`[Recovery] ${label} became unresponsive; watching for recovery...`);
+    // Never abruptly restart the Main Console on a brief OS sleep/Defender/GC hiccup.
+    // Give the main console a 90s grace window and only reload if the renderer actually crashed;
+    // give secondary displays a 45s grace window.
+    const graceMs = isMainConsole ? 90000 : 45000;
+    console.warn(`[Recovery] ${label} temporarily unresponsive; waiting ${graceMs / 1000}s before intervention...`);
     unresponsiveTimer = setTimeout(() => {
       unresponsiveTimer = null;
-      if (win && !win.isDestroyed()) {
-        attemptSafeReload('unresponsive-timeout');
+      if (!win || win.isDestroyed()) return;
+      if (isMainConsole) {
+        try {
+          if (win.webContents && !win.webContents.isDestroyed() && win.webContents.isCrashed()) {
+            attemptSafeReload('unresponsive-crashed');
+          } else if (win.webContents && !win.webContents.isDestroyed()) {
+            // Non-destructive compositor nudge instead of restarting the entire operator session
+            console.warn(`[Recovery] ${label} still slow after 90s but renderer is alive; nudging repaint without restart.`);
+            win.webContents.invalidate();
+          }
+        } catch {
+          // ignore
+        }
+      } else {
+        try {
+          if (win.webContents && !win.webContents.isDestroyed() && win.webContents.isCrashed()) {
+            attemptSafeReload('unresponsive-crashed');
+          } else if (win.webContents && !win.webContents.isDestroyed()) {
+            console.warn(`[Recovery] ${label} temporarily slow; nudging repaint without abrupt reload.`);
+            win.webContents.invalidate();
+          }
+        } catch {
+          // ignore
+        }
       }
-    }, 10000);
+    }, graceMs);
   });
 
   win.on('responsive', () => {
@@ -2339,6 +2500,10 @@ function attachWindowRecovery(win, label, getReloadUrl, options = {}) {
     if (unresponsiveTimer) {
       clearTimeout(unresponsiveTimer);
       unresponsiveTimer = null;
+    }
+    if (reloadTimer) {
+      clearTimeout(reloadTimer);
+      reloadTimer = null;
     }
   });
 }
@@ -2375,8 +2540,74 @@ function createMainWindow() {
     },
   });
 
-  // Intercept window.open calls (Stage, NDI, etc.)
+  // Intercept window.open calls (Stage, NDI, Firebase Google OAuth popup, etc.)
   // Route preview/presenter to singleton frameless always-on-top windows so 2 windows never open
+  const isOAuthPopupUrl = (rawUrl) => {
+    if (!rawUrl || rawUrl === 'about:blank') return true;
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== 'https:') return false;
+      const host = parsed.hostname.toLowerCase();
+      return (
+        host === 'accounts.google.com' ||
+        host === 'apis.google.com' ||
+        host.endsWith('.firebaseapp.com') ||
+        host.endsWith('.web.app')
+      );
+    } catch {
+      return false;
+    }
+  };
+
+  const isAllowedOAuthNavigationUrl = (rawUrl) => {
+    if (!rawUrl || rawUrl === 'about:blank') return true;
+    try {
+      const parsed = new URL(rawUrl);
+      const host = parsed.hostname.toLowerCase();
+      if (parsed.protocol === 'http:' && (host === '127.0.0.1' || host === 'localhost')) {
+        return true;
+      }
+      if (parsed.protocol !== 'https:') return false;
+      return (
+        host === 'accounts.google.com' ||
+        host === 'accounts.youtube.com' ||
+        host === 'apis.google.com' ||
+        host === 'myaccount.google.com' ||
+        host.endsWith('.google.com') ||
+        host.endsWith('.gstatic.com') ||
+        host.endsWith('.googleusercontent.com') ||
+        host.endsWith('.firebaseapp.com') ||
+        host.endsWith('.web.app')
+      );
+    } catch {
+      return false;
+    }
+  };
+
+  mainWindow.webContents.on('did-create-window', (childWindow) => {
+    try {
+      // Strip Electron token from OAuth popup User-Agent so Google Sign-In does not reject with disallowed_useragent
+      const currentUa = childWindow.webContents.getUserAgent() || '';
+      const cleanUa = currentUa.replace(/\s*Electron\/[^\s]+/gi, '').trim();
+      if (cleanUa && cleanUa !== currentUa) {
+        childWindow.webContents.setUserAgent(cleanUa);
+      }
+      childWindow.webContents.on('will-navigate', (navEvent, navUrl) => {
+        if (!isAllowedOAuthNavigationUrl(navUrl)) {
+          navEvent.preventDefault();
+        }
+      });
+      childWindow.webContents.setWindowOpenHandler(({ url: nestedUrl }) => {
+        if (isAllowedOAuthNavigationUrl(nestedUrl)) {
+          return { action: 'allow' };
+        }
+        return { action: 'deny' };
+      });
+    } catch {
+      // Ignore child window configuration error
+    }
+  });
+
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     const isPreviewWindow = typeof url === 'string' && url.includes('display=preview');
     const isMultiPreviewWindow = typeof url === 'string' && url.includes('display=multi_preview');
@@ -2393,6 +2624,29 @@ function createMainWindow() {
     if (isPresenterWindow) {
       openPresenterWindow();
       return { action: 'deny' };
+    }
+
+    // Allow Firebase / Google Sign-In popups in a strictly sandboxed window (no preload / no electronAPI)
+    if (isOAuthPopupUrl(url)) {
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          width: 520,
+          height: 680,
+          minWidth: 420,
+          minHeight: 540,
+          resizable: true,
+          autoHideMenuBar: true,
+          title: 'Sign in - ProTimer',
+          icon: iconPath,
+          parent: mainWindow,
+          webPreferences: {
+            nodeIntegration: false,
+            contextIsolation: true,
+            sandbox: true,
+          },
+        },
+      };
     }
 
     // Security check: only allow opening child windows with preload for trusted local ProTimer URLs
@@ -2453,7 +2707,7 @@ function createMainWindow() {
   });
 
   const url = getBaseUrl();
-  attachWindowRecovery(mainWindow, 'MainConsoleWindow', () => getBaseUrl());
+  attachWindowRecovery(mainWindow, 'MainConsoleWindow', () => getBaseUrl(), { isMainConsole: true });
   mainWindow.loadURL(url);
 
   mainWindow.once('ready-to-show', () => {
@@ -3952,16 +4206,18 @@ function setupAutoUpdater() {
         });
       });
 
-      autoUpdater.on('update-downloaded', async (info) => {
+      autoUpdater.on('update-downloaded', (info) => {
         const downloadedVersion = normalizeVersion((info && info.version) || latestUpdateStatus.availableVersion || '');
         const tagUrl = downloadedVersion
           ? `https://github.com/${GITHUB_RELEASE_REPO.owner}/${GITHUB_RELEASE_REPO.repo}/releases/tag/v${downloadedVersion}`
           : DEFAULT_RELEASES_URL;
+        // Broadcast silently to the in-app update badge — NEVER pop a native restart dialog
+        // during multi-hour operation where pressing Space/Enter could accidentally restart ProTimer.
         broadcastUpdateStatus({
           status: 'downloaded',
           availableVersion: downloadedVersion || 'latest',
           percent: 100,
-          message: `Update v${downloadedVersion || 'latest'} is downloaded and ready to install.`,
+          message: `Update v${downloadedVersion || 'latest'} is downloaded and ready to install when you choose.`,
           error: null,
           releaseUrl: tagUrl,
           releaseNotes:
@@ -3970,39 +4226,6 @@ function setupAutoUpdater() {
           checkedAt: Date.now(),
           source: 'electron-updater',
         });
-
-        // Never interrupt a live church/stage event with a blocking modal dialog while a timer is running
-        const isLiveTimerActive =
-          lanState.masterState &&
-          (lanState.masterState.status === 'running' ||
-            lanState.masterState.status === 'overtime');
-        if (isLiveTimerActive) {
-          return;
-        }
-
-        try {
-          const dialogOpts = {
-            type: 'info',
-            buttons: ['Restart and Install Now', 'Later'],
-            defaultId: 0,
-            cancelId: 1,
-            title: 'ProTimer Update Ready',
-            message: `ProTimer v${downloadedVersion || 'latest'} has been downloaded.`,
-            detail:
-              'A new version of ProTimer is ready to install. Would you like to restart the application now to apply the update?',
-          };
-
-          const result =
-            mainWindow && !mainWindow.isDestroyed()
-              ? await dialog.showMessageBox(mainWindow, dialogOpts)
-              : await dialog.showMessageBox(dialogOpts);
-
-          if (result.response === 0) {
-            performQuitAndInstall();
-          }
-        } catch (err) {
-          console.warn('[AutoUpdater] Failed to show update prompt:', err && err.message);
-        }
       });
 
       autoUpdater.on('error', (err) => {
@@ -4030,23 +4253,31 @@ function setupAutoUpdater() {
     }
   }
 
+  const isLiveProductionActive = () => {
+    const status = lanState.masterState && lanState.masterState.status;
+    if (status === 'running' || status === 'overtime') return true;
+    if (outputWindowsByList.size > 0) return true;
+    if (multiOutputWindow && !multiOutputWindow.isDestroyed()) return true;
+    return false;
+  };
+
   // Automatic startup check (delayed slightly so splash screen & UI finish initializing cleanly)
   if (app.isPackaged && shouldAutoCheckForUpdates()) {
     if (autoUpdateStartupTimer) {
       clearTimeout(autoUpdateStartupTimer);
     }
     autoUpdateStartupTimer = setTimeout(() => {
-      if (shouldAutoCheckForUpdates()) {
+      if (shouldAutoCheckForUpdates() && !isLiveProductionActive()) {
         performUpdateCheck({ silent: true }).catch(() => {});
       }
     }, 4500);
 
-    // Check periodically every 1 hour
+    // Check periodically every 1 hour only when no live production output/timer is active
     if (autoUpdateIntervalTimer) {
       clearInterval(autoUpdateIntervalTimer);
     }
     autoUpdateIntervalTimer = setInterval(() => {
-      if (shouldAutoCheckForUpdates()) {
+      if (shouldAutoCheckForUpdates() && !isLiveProductionActive()) {
         performUpdateCheck({ silent: true }).catch(() => {});
       }
     }, AUTO_UPDATE_CHECK_INTERVAL_MS);
@@ -4240,6 +4471,14 @@ app.whenReady().then(async () => {
 
 app.on('before-quit', () => {
   stopDisplayPowerSaveBlocker();
+  if (autoUpdateStartupTimer) {
+    clearTimeout(autoUpdateStartupTimer);
+    autoUpdateStartupTimer = null;
+  }
+  if (autoUpdateIntervalTimer) {
+    clearInterval(autoUpdateIntervalTimer);
+    autoUpdateIntervalTimer = null;
+  }
   if (embeddedSseKeepaliveTimer) {
     clearInterval(embeddedSseKeepaliveTimer);
     embeddedSseKeepaliveTimer = null;

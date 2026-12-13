@@ -98,6 +98,7 @@ class NdiStreamService {
   private cachedImages: Map<string, HTMLImageElement> = new Map();
   private cachedVideos: Map<string, HTMLVideoElement> = new Map();
   private isSendingFrame = false;
+  private isEncodingFrame = false;
   private activeFrameAbortController: AbortController | null = null;
   private receiversCount = 0;
   private frameCount = 0;
@@ -109,6 +110,12 @@ class NdiStreamService {
   private lastEncodedVisualSig = '';
   private lastEncodedFrameAt = 0;
   private isFetchingNetworkInfo = false;
+
+  private shortMediaKey(url?: string | null): string {
+    if (!url) return '';
+    if (url.length <= 72) return url;
+    return `${url.length}:${url.slice(0, 40)}:${url.slice(-24)}`;
+  }
 
   constructor() {
     if (typeof window !== 'undefined') {
@@ -544,16 +551,16 @@ class NdiStreamService {
     // Schedule initial frame asynchronously so button click returns in 0ms
     setTimeout(() => {
       if (this.isAnyStreamActive()) {
-        this.renderAndTransmitFrame();
+        void this.renderAndTransmitFrame();
       }
     }, 16);
 
-    // 10 FPS (100ms) keeps all NDI countdown displays in tight real-time sync with Fullscreen/Console
-    const intervalMs = 100;
+    // 150ms polling checks visual state cleanly while keeping main-thread CPU & GC headroom for 24h+ runs
+    const intervalMs = 150;
 
     this.renderTimer = setInterval(() => {
       if (!this.isAnyStreamActive()) return;
-      this.renderAndTransmitFrame();
+      void this.renderAndTransmitFrame();
     }, intervalMs);
   }
 
@@ -669,9 +676,9 @@ class NdiStreamService {
     ctx.restore();
   }
 
-  private renderAndTransmitFrame(): void {
+  private async renderAndTransmitFrame(): Promise<void> {
     if (!this.isAnyStreamActive() || typeof document === 'undefined') return;
-    if (this.isSendingFrame) return;
+    if (this.isSendingFrame || this.isEncodingFrame) return;
 
     const status = this.getStatus();
     const prefs = storageService.getPreferences();
@@ -724,19 +731,18 @@ class NdiStreamService {
     const nowMs = Date.now();
     const clockSecBucket = Math.floor(nowMs / 1000);
     const blinkBucket = Math.floor(nowMs / 500);
-    const pulseBucket = Math.floor(nowMs / 120);
-
-    const videoFrameBucket = Math.floor(nowMs / 100);
+    const pulseBucket = Math.floor(nowMs / 250);
+    const videoFrameBucket = Math.floor(nowMs / 150);
+    const fsElements = getTargetElements(prefs, 'fullscreen_ndi_preview');
+    const showProgress = Boolean(prefs.showProgressBar || fsElements.progress_bar?.visible);
     let hasActiveVideoBg = false;
 
-    // Deduplicate identical visual frames so we don't re-encode 1280x720 canvas & 3.7MB bitmaps
-    // 10x/sec when the displayed second and visual overlays have not changed!
-    // Native NDI C++ keepalive continues delivering the latest frame smoothly at full cadence.
+    // Deduplicate identical visual frames using compact media fingerprints (never concatenate raw multi-MB base64 strings!)
     let visualSig = `${cw}x${ch}|${status.alphaChannel ? 1 : 0}|${status.multiActive ? 1 : 0}|${isBlackout ? 1 : 0}|${payload?.isClockMode ? clockSecBucket : 0}|${payload?.activeMessage?.visible ? `${payload.activeMessage.text}:${payload.activeMessage.color}` : ''}`;
     for (const lid of targetListIds) {
       const c = listCueMap.get(lid);
       const secRounded = c ? Math.floor(c.secondsRemaining) : 0;
-      const pctRounded = c ? Math.round((c.progressPercent || 0) * 2) : 0;
+      const pctRounded = showProgress && c ? Math.round(c.progressPercent || 0) : 0;
       const needsBlink = Boolean(c?.alertOnOff && (c.status === 'running' || c.status === 'overtime'));
       const needsPulse = Boolean(c?.alertFlash && prefs.flashAlertsEnabled !== false && (c.status === 'running' || c.status === 'overtime'));
       const needsClock = Boolean(c?.activeTimer?.type === 'digital_clock');
@@ -749,104 +755,119 @@ class NdiStreamService {
         const vid = this.getVideoElement(lidBgUrl);
         if (vid) hasActiveVideoBg = true;
       }
-      visualSig += `|${lid}:${c?.activeTimer?.id || ''}:${c?.activeTimer?.name || ''}:${c?.status || 'idle'}:${secRounded}:${c?.isOvertime ? 1 : 0}:${c?.activeAlertLevel || 'none'}:${c?.alertColor || ''}:${pctRounded}:${needsBlink ? blinkBucket : 0}:${needsPulse ? pulseBucket : 0}:${needsClock ? clockSecBucket : 0}:${lidBgUrl}`;
+      const bgKey = this.shortMediaKey(lidBgUrl);
+      visualSig += `|${lid}:${c?.activeTimer?.id || ''}:${c?.activeTimer?.name || ''}:${c?.status || 'idle'}:${secRounded}:${c?.isOvertime ? 1 : 0}:${c?.activeAlertLevel || 'none'}:${c?.alertColor || ''}:${pctRounded}:${needsBlink ? blinkBucket : 0}:${needsPulse ? pulseBucket : 0}:${needsClock ? clockSecBucket : 0}:${bgKey}`;
     }
     if (hasActiveVideoBg) {
       visualSig += `|vid:${videoFrameBucket}`;
     }
 
-    if (visualSig === this.lastEncodedVisualSig && nowMs - this.lastEncodedFrameAt < 1000) {
+    const elapsedSinceEncode = nowMs - this.lastEncodedFrameAt;
+    // When nothing changed visually, only send a gentle 5s keepalive (native NDI C++ keepalive handles continuous playback)
+    if (visualSig === this.lastEncodedVisualSig && elapsedSinceEncode < 5000) {
       return;
     }
-    this.lastEncodedVisualSig = visualSig;
-    this.lastEncodedFrameAt = nowMs;
-    // In standalone Node.js mode (non-Electron), nativeImage isn't available on the server,
-    // so attach raw RGBA pixels whenever the native NDI runtime DLL is loaded.
-    const isElectronEnv =
-      typeof window !== 'undefined' &&
-      Boolean((window as unknown as { electronAPI?: { isElectron?: boolean } }).electronAPI?.isElectron);
-    const includeRawRgba = !isElectronEnv && Boolean(this.nativeNdi?.nativeNdiAvailable);
-
-    const perListFrames: Record<
-      string,
-      { sourceName: string; frameDataUrl: string; rawRgbaBase64?: string }
-    > = {};
-
-    for (const lid of targetListIds) {
-      ctx.clearRect(0, 0, cw, ch);
-      const cueSummary = listCueMap.get(lid);
-      const listName =
-        cueSummary?.listName || lists.find((l) => l.id === lid)?.name || 'List 1';
-      const sourceName =
-        status.sourceNamesByList[lid] || formatListNdiSourceName(listName, prefs.ndiSourceName);
-
-      if (isBlackout) {
-        if (!status.alphaChannel) {
-          ctx.fillStyle = '#000000';
-          ctx.fillRect(0, 0, cw, ch);
-        }
-      } else {
-        this.drawSingleListFrame(
-          ctx,
-          cw,
-          ch,
-          lid,
-          cueSummary,
-          payload,
-          prefs,
-          status.alphaChannel
-        );
-      }
-
-      const encoded = this.extractCanvasFrame(ctx, cw, ch, status.alphaChannel, includeRawRgba);
-      if (encoded) {
-        perListFrames[lid] = {
-          sourceName,
-          frameDataUrl: encoded.frameDataUrl,
-          ...(encoded.rawRgbaBase64 ? { rawRgbaBase64: encoded.rawRgbaBase64 } : {}),
-        };
-      }
+    // Enforce a minimum encode interval so rapid visual transitions never starve Chromium's main thread or GC
+    const minEncodeGapMs = hasActiveVideoBg ? 150 : status.alphaChannel ? 300 : 180;
+    if (this.lastEncodedVisualSig !== '' && elapsedSinceEncode < minEncodeGapMs) {
+      return;
     }
 
-    // Also render the primary / Multi frame
-    let primaryFrame: { frameDataUrl: string; rawRgbaBase64?: string } | null = null;
-    if (this.multiActive) {
-      ctx.clearRect(0, 0, cw, ch);
-      if (isBlackout) {
-        if (!status.alphaChannel) {
-          ctx.fillStyle = '#000000';
-          ctx.fillRect(0, 0, cw, ch);
-        }
-      } else {
-        this.drawMultiFrame(
-          ctx,
-          cw,
-          ch,
-          resolvedListCues,
-          payload,
-          prefs,
-          status.alphaChannel
-        );
-      }
-      primaryFrame = this.extractCanvasFrame(ctx, cw, ch, status.alphaChannel, includeRawRgba);
-    } else {
-      const activeLid =
-        payload?.activeListId ||
-        timerManagerService.getSnapshot().activeListId ||
-        targetListIds[0];
-      const chosen =
-        (activeLid && perListFrames[activeLid]) ||
-        (targetListIds[0] ? perListFrames[targetListIds[0]] : null);
-      if (chosen) {
-        primaryFrame = {
-          frameDataUrl: chosen.frameDataUrl,
-          ...(chosen.rawRgbaBase64 ? { rawRgbaBase64: chosen.rawRgbaBase64 } : {}),
-        };
-      }
-    }
+    this.isEncodingFrame = true;
+    try {
+      this.lastEncodedVisualSig = visualSig;
+      this.lastEncodedFrameAt = nowMs;
 
-    if (primaryFrame || Object.keys(perListFrames).length > 0) {
-      this.transmitEncodedFrames(cw, ch, status, primaryFrame, perListFrames);
+      // In standalone Node.js mode (non-Electron), nativeImage isn't available on the server,
+      // so attach raw RGBA pixels whenever the native NDI runtime DLL is loaded.
+      const isElectronEnv =
+        typeof window !== 'undefined' &&
+        Boolean((window as unknown as { electronAPI?: { isElectron?: boolean } }).electronAPI?.isElectron);
+      const includeRawRgba = !isElectronEnv && Boolean(this.nativeNdi?.nativeNdiAvailable);
+
+      const perListFrames: Record<
+        string,
+        { sourceName: string; frameDataUrl: string; rawRgbaBase64?: string }
+      > = {};
+
+      for (const lid of targetListIds) {
+        if (!this.isAnyStreamActive()) return;
+        ctx.clearRect(0, 0, cw, ch);
+        const cueSummary = listCueMap.get(lid);
+        const listName =
+          cueSummary?.listName || lists.find((l) => l.id === lid)?.name || 'List 1';
+        const sourceName =
+          status.sourceNamesByList[lid] || formatListNdiSourceName(listName, prefs.ndiSourceName);
+
+        if (isBlackout) {
+          if (!status.alphaChannel) {
+            ctx.fillStyle = '#000000';
+            ctx.fillRect(0, 0, cw, ch);
+          }
+        } else {
+          this.drawSingleListFrame(
+            ctx,
+            cw,
+            ch,
+            lid,
+            cueSummary,
+            payload,
+            prefs,
+            status.alphaChannel
+          );
+        }
+
+        const encoded = await this.extractCanvasFrameAsync(ctx, cw, ch, status.alphaChannel, includeRawRgba);
+        if (encoded) {
+          perListFrames[lid] = {
+            sourceName,
+            frameDataUrl: encoded.frameDataUrl,
+            ...(encoded.rawRgbaBase64 ? { rawRgbaBase64: encoded.rawRgbaBase64 } : {}),
+          };
+        }
+      }
+
+      if (!this.isAnyStreamActive()) return;
+
+      // Also render the primary / Multi frame (reuse perListFrames via primaryListId when not in multiActive mode to halve JSON & RAM)
+      let primaryFrame: { frameDataUrl: string; rawRgbaBase64?: string } | null = null;
+      let primaryListId: string | undefined;
+      if (this.multiActive) {
+        ctx.clearRect(0, 0, cw, ch);
+        if (isBlackout) {
+          if (!status.alphaChannel) {
+            ctx.fillStyle = '#000000';
+            ctx.fillRect(0, 0, cw, ch);
+          }
+        } else {
+          this.drawMultiFrame(
+            ctx,
+            cw,
+            ch,
+            resolvedListCues,
+            payload,
+            prefs,
+            status.alphaChannel
+          );
+        }
+        primaryFrame = await this.extractCanvasFrameAsync(ctx, cw, ch, status.alphaChannel, includeRawRgba);
+      } else {
+        const activeLid =
+          payload?.activeListId ||
+          timerManagerService.getSnapshot().activeListId ||
+          targetListIds[0];
+        if (activeLid && perListFrames[activeLid]) {
+          primaryListId = activeLid;
+        } else if (targetListIds[0] && perListFrames[targetListIds[0]]) {
+          primaryListId = targetListIds[0];
+        }
+      }
+
+      if (primaryFrame || primaryListId || Object.keys(perListFrames).length > 0) {
+        void this.transmitEncodedFrames(cw, ch, status, primaryFrame, perListFrames, primaryListId);
+      }
+    } finally {
+      this.isEncodingFrame = false;
     }
   }
 
@@ -860,17 +881,55 @@ class NdiStreamService {
     return btoa(chunks.join(''));
   }
 
-  private extractCanvasFrame(
+  private canvasToDataUrlAsync(
+    canvas: HTMLCanvasElement,
+    mime: string,
+    quality?: number
+  ): Promise<string | null> {
+    if (typeof canvas.toBlob !== 'function' || typeof FileReader === 'undefined') {
+      try {
+        return Promise.resolve(canvas.toDataURL(mime, quality));
+      } catch {
+        return Promise.resolve(null);
+      }
+    }
+    return new Promise((resolve) => {
+      try {
+        canvas.toBlob(
+          (blob) => {
+            if (!blob) {
+              resolve(null);
+              return;
+            }
+            const reader = new FileReader();
+            reader.onloadend = () => {
+              resolve(typeof reader.result === 'string' ? reader.result : null);
+            };
+            reader.onerror = () => resolve(null);
+            reader.readAsDataURL(blob);
+          },
+          mime,
+          quality
+        );
+      } catch {
+        try {
+          resolve(canvas.toDataURL(mime, quality));
+        } catch {
+          resolve(null);
+        }
+      }
+    });
+  }
+
+  private async extractCanvasFrameAsync(
     ctx: CanvasRenderingContext2D,
     cw: number,
     ch: number,
     alphaChannel: boolean,
     includeRawRgba: boolean
-  ): { frameDataUrl: string; rawRgbaBase64?: string } | null {
+  ): Promise<{ frameDataUrl: string; rawRgbaBase64?: string } | null> {
     if (!this.canvas) return null;
-    // Fast hardware-accelerated JPEG when opaque (~2ms); PNG only when transparent alpha is explicitly enabled
-    const mime = alphaChannel ? 'image/png' : 'image/jpeg';
-    const frameDataUrl = this.canvas.toDataURL(mime, alphaChannel ? undefined : 0.85);
+    // Extract raw pixels BEFORE async yield if needed while canvas content matches this list
     let rawRgbaBase64: string | undefined;
     if (includeRawRgba) {
       try {
@@ -880,6 +939,14 @@ class NdiStreamService {
         // Ignore getImageData errors
       }
     }
+    // Off-main-thread canvas.toBlob prevents UI thread freezes even with 1280x720 PNG Alpha
+    const mime = alphaChannel ? 'image/png' : 'image/jpeg';
+    const frameDataUrl = await this.canvasToDataUrlAsync(
+      this.canvas,
+      mime,
+      alphaChannel ? undefined : 0.85
+    );
+    if (!frameDataUrl) return null;
     return rawRgbaBase64 ? { frameDataUrl, rawRgbaBase64 } : { frameDataUrl };
   }
 
@@ -1373,7 +1440,8 @@ class NdiStreamService {
     perListFrames: Record<
       string,
       { sourceName: string; frameDataUrl: string; rawRgbaBase64?: string }
-    >
+    >,
+    primaryListId?: string
   ): Promise<void> {
     this.isSendingFrame = true;
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
@@ -1381,7 +1449,7 @@ class NdiStreamService {
     const timeoutId = controller
       ? setTimeout(() => {
           controller.abort();
-        }, 1500)
+        }, 6000)
       : null;
 
     try {
@@ -1390,8 +1458,9 @@ class NdiStreamService {
         headers: { 'Content-Type': 'application/json' },
         signal: controller?.signal,
         body: JSON.stringify({
-          frameDataUrl: primaryFrame?.frameDataUrl,
-          rawRgbaBase64: primaryFrame?.rawRgbaBase64,
+          ...(primaryFrame?.frameDataUrl ? { frameDataUrl: primaryFrame.frameDataUrl } : {}),
+          ...(primaryFrame?.rawRgbaBase64 ? { rawRgbaBase64: primaryFrame.rawRgbaBase64 } : {}),
+          ...(primaryListId ? { primaryListId } : {}),
           sourceName: status.multiActive ? status.multiSourceName : status.sourceName,
           perListFrames,
           width: w,

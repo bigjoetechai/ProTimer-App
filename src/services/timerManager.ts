@@ -1809,11 +1809,12 @@ class TimerManagerService {
       renderKey += `${t.id}:${t.status}:${secBucket}:${alertCount}|`;
     });
 
+      // Only notify React UI & displays when a displayed second/status/alert changed (or 10Hz for stopwatches / 1s heartbeat)
       if (
         completedTimers.length > 0 ||
         hasStopwatch ||
         renderKey !== this.lastTickRenderKey ||
-        now - this.lastTickNotifyAt >= 250
+        now - this.lastTickNotifyAt >= 1000
       ) {
         this.lastTickRenderKey = renderKey;
         this.lastTickNotifyAt = now;

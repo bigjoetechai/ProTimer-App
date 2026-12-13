@@ -12,16 +12,38 @@ class AudioController {
 
   private getAudioContext(): AudioContext | null {
     if (typeof window === 'undefined') return null;
+    if (this.ctx && this.ctx.state === 'closed') {
+      this.ctx = null;
+    }
     if (!this.ctx) {
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (AudioCtx) {
-        this.ctx = new AudioCtx();
+        try {
+          this.ctx = new AudioCtx();
+        } catch {
+          return null;
+        }
       }
     }
     if (this.ctx && this.ctx.state === 'suspended') {
       this.ctx.resume().catch(() => {});
     }
     return this.ctx;
+  }
+
+  private scheduleAutoDisconnect(osc: OscillatorNode, gain: GainNode): void {
+    osc.onended = () => {
+      try {
+        osc.disconnect();
+      } catch {
+        // Ignore disconnect error
+      }
+      try {
+        gain.disconnect();
+      } catch {
+        // Ignore disconnect error
+      }
+    };
   }
 
   public setMuted(muted: boolean): void {
@@ -59,6 +81,7 @@ class AudioController {
 
     osc.connect(gain);
     gain.connect(ctx.destination);
+    this.scheduleAutoDisconnect(osc, gain);
 
     osc.start(now);
     osc.stop(now + 0.19);
@@ -84,6 +107,7 @@ class AudioController {
 
     osc.connect(gain);
     gain.connect(ctx.destination);
+    this.scheduleAutoDisconnect(osc, gain);
 
     osc.start(now);
     osc.stop(now + 0.36);
@@ -110,6 +134,7 @@ class AudioController {
 
       osc.connect(gain);
       gain.connect(ctx.destination);
+      this.scheduleAutoDisconnect(osc, gain);
 
       osc.start(now);
       osc.stop(now + 0.1);
@@ -137,6 +162,7 @@ class AudioController {
 
       osc.connect(gain);
       gain.connect(ctx.destination);
+      this.scheduleAutoDisconnect(osc, gain);
 
       osc.start(now);
       osc.stop(now + 0.09);
@@ -165,6 +191,7 @@ class AudioController {
 
       osc.connect(gain);
       gain.connect(ctx.destination);
+      this.scheduleAutoDisconnect(osc, gain);
 
       osc.start(now);
       osc.stop(now + 0.65);
@@ -195,6 +222,7 @@ class AudioController {
 
     osc.connect(gain);
     gain.connect(ctx.destination);
+    this.scheduleAutoDisconnect(osc, gain);
 
     osc.start(now);
     osc.stop(now + 0.56);

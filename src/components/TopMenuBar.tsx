@@ -18,6 +18,7 @@ import {
   CheckCircle2,
   Wifi,
   Globe,
+  Eye,
   Info,
   Mail,
   FileText,
@@ -40,6 +41,7 @@ interface TopMenuBarProps {
   onOpenFeedback?: () => void;
   onOpenLanModal?: () => void;
   isGlobalLiveActive?: boolean;
+  globalLiveViewerCount?: number;
   onOpenGlobalLive?: () => void;
   onNewTimer: () => void;
   onAddTimerType?: (type: 'countdown' | 'count_up' | 'end_time' | 'stopwatch' | 'clock' | 'empty' | 'spacer') => void;
@@ -74,6 +76,7 @@ export const TopMenuBar: React.FC<TopMenuBarProps> = ({
   onOpenFeedback,
   onOpenLanModal,
   isGlobalLiveActive = false,
+  globalLiveViewerCount = 0,
   onOpenGlobalLive,
   onNewTimer,
   onAddTimerType,
@@ -871,15 +874,21 @@ export const TopMenuBar: React.FC<TopMenuBarProps> = ({
             onClick={() => setShowCloudMenu(!showCloudMenu)}
             title={
               isGlobalLiveActive
-                ? 'Global Live Link Broadcasting Worldwide'
+                ? `Global Live Link Broadcasting Worldwide — ${globalLiveViewerCount} watching live`
                 : 'Local-First Mode & Global Live Link'
             }
-            className={`glass-btn glass-btn-subtle w-7 h-7 rounded-full flex items-center justify-center cursor-pointer relative ${
-              isGlobalLiveActive ? 'glass-btn-emerald-active' : ''
+            className={`glass-btn glass-btn-subtle h-7 rounded-full flex items-center justify-center cursor-pointer relative ${
+              isGlobalLiveActive ? 'glass-btn-emerald-active px-2 gap-1.5' : 'w-7'
             }`}
           >
             {isGlobalLiveActive ? (
-              <Globe className="w-3.5 h-3.5 text-emerald-200" />
+              <>
+                <Globe className="w-3.5 h-3.5 text-emerald-200 shrink-0" />
+                <span className="inline-flex items-center gap-1 text-[11px] font-mono tabular-nums font-semibold text-white">
+                  <Eye className="w-3 h-3 opacity-90 shrink-0" />
+                  <span>{globalLiveViewerCount}</span>
+                </span>
+              </>
             ) : (
               <Cloud className={`w-3.5 h-3.5 ${cloudStatus === 'synced' ? 'text-emerald-400' : 'text-cyan-400'}`} />
             )}
@@ -915,10 +924,10 @@ export const TopMenuBar: React.FC<TopMenuBarProps> = ({
                     isGlobalLiveActive ? 'glass-btn-emerald-active' : 'glass-btn-emerald'
                   }`}
                 >
-                  <Globe className="w-3.5 h-3.5" />
+                  <Globe className="w-3.5 h-3.5 shrink-0" />
                   <span>
                     {isGlobalLiveActive
-                      ? 'Manage Global Live Link (LIVE)'
+                      ? `Global Live (${globalLiveViewerCount} watching)`
                       : 'Global Live Link (Worldwide)...'}
                   </span>
                 </button>

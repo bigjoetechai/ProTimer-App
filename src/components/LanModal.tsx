@@ -104,14 +104,30 @@ export const LanModal: React.FC<LanModalProps> = ({
   const [pinSavedToast, setPinSavedToast] = useState<boolean>(false);
   const [isQrEnlarged, setIsQrEnlarged] = useState<boolean>(false);
   const urlInputRef = useRef<HTMLInputElement>(null);
+  const isFetchingLanInfoRef = useRef<boolean>(false);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   const fetchLanInfoForList = async (targetListId: string, syncLocalToServer = false) => {
+    if (!syncLocalToServer && isFetchingLanInfoRef.current) return;
+    isFetchingLanInfoRef.current = true;
+    if (syncLocalToServer && abortControllerRef.current) {
+      try {
+        abortControllerRef.current.abort();
+      } catch {
+        // ignore
+      }
+    }
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    abortControllerRef.current = controller;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 5000) : null;
+
     try {
       const localCfg = getLocalListLanCfg(targetListId);
       if (syncLocalToServer && localCfg) {
         await fetch(resolveApiUrl('/api/lan/pin'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-ProTimer-Console': '1' },
+          signal: controller?.signal,
           body: JSON.stringify({
             listId: targetListId,
             pin: localCfg.pin,
@@ -122,9 +138,11 @@ export const LanModal: React.FC<LanModalProps> = ({
 
       const res = await fetch(resolveApiUrl(`/api/lan/info?listId=${encodeURIComponent(targetListId)}`), {
         headers: { 'X-ProTimer-Console': '1' },
+        signal: controller?.signal,
       });
-      if (res.ok) {
+      if (res.ok && !controller?.signal.aborted) {
         const data: LanInfoResponse = await res.json();
+        if (controller?.signal.aborted) return;
         setLanInfo(data);
         setSelectedIp((prev) => (prev && data.ips?.includes(prev) ? prev : data.ip));
         if (syncLocalToServer) {
@@ -151,20 +169,44 @@ export const LanModal: React.FC<LanModalProps> = ({
         }
       }
     } catch {
-      // Fallback when running in preview without LAN server
+      // Fallback when running in preview without LAN server or aborted on unmount
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      isFetchingLanInfoRef.current = false;
     }
   };
 
   useEffect(() => {
     if (!isOpen) {
       setIsQrEnlarged(false);
+      if (abortControllerRef.current) {
+        try {
+          abortControllerRef.current.abort();
+        } catch {
+          // ignore
+        }
+        abortControllerRef.current = null;
+      }
       return;
     }
-    fetchLanInfoForList(activeListId, true);
+    void fetchLanInfoForList(activeListId, true);
     const interval = setInterval(() => {
-      fetchLanInfoForList(activeListId, false);
-    }, 2000);
-    return () => clearInterval(interval);
+      void fetchLanInfoForList(activeListId, false);
+    }, 3000);
+    return () => {
+      clearInterval(interval);
+      if (abortControllerRef.current) {
+        try {
+          abortControllerRef.current.abort();
+        } catch {
+          // ignore
+        }
+        abortControllerRef.current = null;
+      }
+    };
   }, [isOpen, activeListId]);
 
   if (!isOpen) return null;

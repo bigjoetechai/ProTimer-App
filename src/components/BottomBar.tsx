@@ -22,6 +22,7 @@ import {
   X,
   Wifi,
   Globe,
+  Eye,
   History,
   Palette,
   FolderInput,
@@ -64,6 +65,7 @@ interface BottomBarProps {
   isLanControlActive?: boolean;
   isLanDisplayActive?: boolean;
   isGlobalLiveActive?: boolean;
+  globalLiveViewerCount?: number;
   onOpenGlobalLive?: () => void;
   activeNdiByList?: Record<string, boolean>;
   ndiStreamStatus?: NdiStreamStatus;
@@ -105,6 +107,7 @@ export const BottomBar: React.FC<BottomBarProps> = ({
   isLanControlActive = false,
   isLanDisplayActive = false,
   isGlobalLiveActive = false,
+  globalLiveViewerCount = 0,
   onOpenGlobalLive,
   activeNdiByList = {},
   ndiStreamStatus,
@@ -569,19 +572,30 @@ export const BottomBar: React.FC<BottomBarProps> = ({
               onClick={onOpenGlobalLive}
               title={
                 isGlobalLiveActive
-                  ? 'Global Live Link Active — Broadcasting timer & schedule worldwide (Click to manage or copy link)'
+                  ? `Global Live Active — ${globalLiveViewerCount} ${
+                      globalLiveViewerCount === 1 ? 'viewer' : 'viewers'
+                    } watching live worldwide (Click to manage or copy link)`
                   : 'Share a worldwide real-time link for remote viewers to watch the timer & schedule anywhere'
               }
-              className={`glass-btn glass-btn-subtle px-3 py-1 rounded-full text-[11px] font-medium flex items-center gap-1.5 cursor-pointer ${
+              className={`glass-btn glass-btn-subtle px-3 py-1 rounded-full text-[11px] font-medium flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 ${
                 isGlobalLiveActive ? 'glass-btn-emerald-active' : ''
               }`}
             >
               {isGlobalLiveActive ? (
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-200 animate-pulse" />
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-200 animate-pulse shrink-0" />
               ) : (
-                <Globe className={`w-3 h-3 ${isDark ? 'text-emerald-400' : 'text-emerald-700'}`} />
+                <Globe className={`w-3 h-3 shrink-0 ${isDark ? 'text-emerald-400' : 'text-emerald-700'}`} />
               )}
               <span>Global Live</span>
+              {isGlobalLiveActive && (
+                <span
+                  aria-label={`${globalLiveViewerCount} watching live`}
+                  className="inline-flex items-center gap-1 pl-1.5 ml-0.5 border-l border-white/25 font-mono tabular-nums font-semibold"
+                >
+                  <Eye className="w-3 h-3 opacity-90 shrink-0" />
+                  <span>{globalLiveViewerCount}</span>
+                </span>
+              )}
             </button>
           )}
         </div>

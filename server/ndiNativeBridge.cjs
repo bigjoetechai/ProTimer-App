@@ -777,13 +777,20 @@ class NdiNativeBridge {
     // OBS Studio, vMix, and NDI Studio Monitor require a steady stream of video frames from
     // each NDI sender to keep the source visible in their NDI discovery list and render video smoothly.
     if (!this.keepAliveTimer) {
+      let keepAliveTickCount = 0;
       this.keepAliveTimer = setInterval(() => {
+        keepAliveTickCount = (keepAliveTickCount + 1) % 5;
+        // When no NDI receivers are connected yet, push at 2Hz (every 500ms) instead of 10Hz
+        // to slash background C++/Koffi churn while keeping instant receiver discovery & latch.
+        if (this.cachedConnectedReceivers === 0 && keepAliveTickCount !== 0) {
+          return;
+        }
         for (const entry of this.sendersByName.values()) {
           if (entry && entry.instance && entry.lastBuffer) {
             this.pushBufferToSenderEntry(entry);
           }
         }
-      }, 66);
+      }, 100);
     }
 
     if (!this.connectionsPollTimer) {
@@ -799,6 +806,10 @@ class NdiNativeBridge {
     for (const entry of this.sendersByName.values()) {
       if (entry && entry.instance) {
         this.safeDestroyInstance(entry.instance);
+      }
+      if (entry) {
+        entry.lastBuffer = null;
+        entry.bufferPool = null;
       }
     }
     this.sendersByName.clear();
@@ -842,14 +853,6 @@ class NdiNativeBridge {
     }
     if (!this.ndiLib) return false;
 
-    // Copy into an isolated Node Buffer so Koffi's background C++ worker thread
-    // always reads stable memory independent of Electron NativeImage lifetime.
-    const buf = Buffer.isBuffer(rawBuffer)
-      ? Buffer.from(rawBuffer.subarray(0, expectedLen))
-      : Buffer.from(
-          new Uint8Array(rawBuffer.buffer, rawBuffer.byteOffset, expectedLen)
-        );
-
     this.lastWidth = width;
     this.lastHeight = height;
     this.lastFps = frameRate || this.lastFps || 30;
@@ -887,7 +890,30 @@ class NdiNativeBridge {
       this.ensureNamedSender(resolvedName, this.activeGroups);
     if (!entry) return false;
 
-    entry.lastBuffer = buf;
+    // Double-buffered reusable Node Buffer pool per sender:
+    // avoids allocating a fresh 3.7MB–8.3MB Buffer on every single frame while guaranteeing
+    // Koffi's background C++ worker thread never reads a buffer currently being overwritten.
+    if (
+      !entry.bufferPool ||
+      entry.bufferPool.length !== 2 ||
+      entry.bufferPool[0].byteLength !== expectedLen
+    ) {
+      entry.bufferPool = [Buffer.allocUnsafe(expectedLen), Buffer.allocUnsafe(expectedLen)];
+    }
+    const inFlightBuf = this.inFlightBuffers.get(entry.instance);
+    const targetBuf =
+      entry.bufferPool[0] === inFlightBuf ? entry.bufferPool[1] : entry.bufferPool[0];
+
+    if (Buffer.isBuffer(rawBuffer)) {
+      rawBuffer.copy(targetBuf, 0, 0, expectedLen);
+    } else {
+      targetBuf.set(
+        new Uint8Array(rawBuffer.buffer, rawBuffer.byteOffset, expectedLen),
+        0
+      );
+    }
+
+    entry.lastBuffer = targetBuf;
     entry.width = width;
     entry.height = height;
     entry.fourCC = fourCC;

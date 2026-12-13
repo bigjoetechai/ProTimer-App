@@ -31,6 +31,11 @@ files:
   - "!node_modules/tailwindcss/**/*"
   - "!node_modules/esbuild/**/*"
   - "!node_modules/@esbuild/**/*"
+  - "!node_modules/eslint/**/*"
+  - "!node_modules/@eslint/**/*"
+  - "!node_modules/@eslint-community/**/*"
+  - "!node_modules/@firebase/eslint-plugin-security-rules/**/*"
+  - "!node_modules/espree/**/*"
 
 publish:
   - provider: github

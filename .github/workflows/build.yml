@@ -10,6 +10,15 @@ on:
       - main
       - master
   workflow_dispatch:
+    inputs:
+      draft:
+        description: 'Save GitHub Release as a draft instead of publishing live immediately'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
 
 concurrency:
   group: protimer-release-${{ github.repository }}
@@ -29,68 +38,156 @@ jobs:
       release_notes_file: ${{ steps.pkg.outputs.release_notes_file }}
       prerelease: ${{ steps.pkg.outputs.prerelease }}
       build_ref: ${{ steps.pkg.outputs.build_ref }}
+      is_draft: ${{ steps.pkg.outputs.is_draft }}
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Determine Release Version & Tag from Release Event, Git Tag, or package.json
+      - name: Auto-Resolve Release Version, Tag & Build Commit
         id: pkg
         shell: bash
         env:
           RELEASE_EVENT_TAG: ${{ github.event.release.tag_name }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          INPUT_DRAFT: ${{ github.event.inputs.draft }}
         run: |
-          PKG_VER=$(node -p "require('./package.json').version")
-          RAW_TAG=""
-          if [[ "${GITHUB_EVENT_NAME}" == "release" && -n "${RELEASE_EVENT_TAG}" ]]; then
-            RAW_TAG="${RELEASE_EVENT_TAG}"
-          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            RAW_TAG="${GITHUB_REF#refs/tags/}"
-          fi
+          node <<'EOF'
+          const { execSync } = require('child_process');
+          const fs = require('fs');
 
-          if [[ -n "${RAW_TAG}" ]]; then
-            TAG_NAME="${RAW_TAG}"
-            # Strip leading 'v' so release tags like v3.5.1 always stamp 3.5.1 into installers & latest*.yml
-            TAG_VER="${TAG_NAME#v}"
-            if [[ "${TAG_VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-              RESOLVED_VER="${TAG_VER}"
-            else
-              RESOLVED_VER="${PKG_VER}"
-            fi
-          else
-            RESOLVED_VER="${PKG_VER}"
-            TAG_NAME="v${PKG_VER}"
-          fi
+          const pkgVer = String(JSON.parse(fs.readFileSync('package.json', 'utf8')).version || '3.5.2')
+            .trim()
+            .replace(/^v/i, '');
+          const eventName = process.env.GITHUB_EVENT_NAME || '';
+          const githubRef = process.env.GITHUB_REF || '';
+          const githubSha = process.env.GITHUB_SHA || '';
+          const releaseEventTag = (process.env.RELEASE_EVENT_TAG || '').trim();
+          const defaultBranch = (process.env.DEFAULT_BRANCH || 'main').trim();
+          const isDraft = process.env.INPUT_DRAFT === 'true' ? 'true' : 'false';
 
-          BUILD_REF="${GITHUB_SHA}"
-          if [[ "${GITHUB_EVENT_NAME}" == "release" && -n "${DEFAULT_BRANCH}" ]]; then
-            git fetch origin "${DEFAULT_BRANCH}" --quiet || true
-            MAIN_SHA=$(git rev-parse "origin/${DEFAULT_BRANCH}" 2>/dev/null || echo "")
-            if [[ -n "${MAIN_SHA}" && "${MAIN_SHA}" != "${GITHUB_SHA}" ]]; then
-              MAIN_PKG_VER=$(git show "${MAIN_SHA}:package.json" 2>/dev/null | node -e "const d=require('fs').readFileSync(0,'utf8'); try{console.log(JSON.parse(d).version||'')}catch{}" || echo "")
-              if [[ "${PKG_VER}" != "${RESOLVED_VER}" && "${MAIN_PKG_VER}" == "${RESOLVED_VER}" ]]; then
-                echo "::warning::Release tag ${TAG_NAME} pointed to older commit ${GITHUB_SHA:0:7} (v${PKG_VER}), while ${DEFAULT_BRANCH} (${MAIN_SHA:0:7}) has v${MAIN_PKG_VER}. Building from ${DEFAULT_BRANCH} (${MAIN_SHA:0:7}) so new features are included."
-                BUILD_REF="${MAIN_SHA}"
-              fi
-            fi
-          fi
+          function parseSemver(v) {
+            const clean = String(v || '').trim().replace(/^v/i, '');
+            const [core, pre = ''] = clean.split('-', 2);
+            const parts = core.split('.').map((n) => parseInt(n, 10));
+            if (parts.length < 3 || parts.some((n) => !Number.isFinite(n))) return null;
+            return { major: parts[0], minor: parts[1], patch: parts[2], pre: pre.trim() };
+          }
 
-          SAFE_TAG=$(echo "${TAG_NAME}" | sed 's/[^A-Za-z0-9._-]/_/g')
-          RELEASE_NOTES_FILE="RELEASE_NOTES_${SAFE_TAG}.md"
-          if [[ "${RESOLVED_VER}" == *-* ]]; then
-            IS_PRERELEASE="true"
-          else
-            IS_PRERELEASE="false"
-          fi
+          function cmpSemver(a, b) {
+            if (a.major !== b.major) return a.major - b.major;
+            if (a.minor !== b.minor) return a.minor - b.minor;
+            if (a.patch !== b.patch) return a.patch - b.patch;
+            if (!a.pre && b.pre) return 1;
+            if (a.pre && !b.pre) return -1;
+            return a.pre.localeCompare(b.pre, undefined, { numeric: true });
+          }
 
-          echo "version=${RESOLVED_VER}" >> "$GITHUB_OUTPUT"
-          echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
-          echo "release_notes_file=${RELEASE_NOTES_FILE}" >> "$GITHUB_OUTPUT"
-          echo "prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
-          echo "build_ref=${BUILD_REF}" >> "$GITHUB_OUTPUT"
-          echo "Resolved Release Tag: ${TAG_NAME} (version ${RESOLVED_VER}, build_ref ${BUILD_REF}, notes ${RELEASE_NOTES_FILE}, prerelease=${IS_PRERELEASE}, repo ${GITHUB_REPOSITORY})"
+          try {
+            execSync('git fetch origin --tags --quiet', { stdio: 'ignore' });
+          } catch {}
+
+          const rawTags = execSync('git tag -l "v*"', { encoding: 'utf8' })
+            .split(/\r?\n/)
+            .map((t) => t.trim())
+            .filter(Boolean);
+
+          const existingTagSha = new Map();
+          const parsedTags = [];
+          for (const tag of rawTags) {
+            const parsed = parseSemver(tag);
+            if (!parsed) continue;
+            let sha = '';
+            try {
+              sha = execSync(`git rev-list -n 1 "${tag}"`, { encoding: 'utf8' }).trim();
+            } catch {}
+            existingTagSha.set(tag, sha);
+            parsedTags.push({ tag, parsed, sha });
+          }
+          parsedTags.sort((x, y) => cmpSemver(y.parsed, x.parsed));
+          const highestTag = parsedTags[0] || null;
+
+          let rawTag = '';
+          if (eventName === 'release' && releaseEventTag) {
+            rawTag = releaseEventTag;
+          } else if (githubRef.startsWith('refs/tags/v')) {
+            rawTag = githubRef.slice('refs/tags/'.length);
+          }
+
+          let resolvedVer = pkgVer;
+          let tagName = `v${pkgVer}`;
+          let buildRef = githubSha;
+
+          if (rawTag) {
+            tagName = rawTag;
+            const stripped = rawTag.replace(/^v/i, '');
+            if (/^\d+\.\d+\.\d+([.-][0-9A-Za-z.-]+)?$/.test(stripped)) {
+              resolvedVer = stripped;
+            }
+            if (eventName === 'release' && defaultBranch) {
+              try {
+                execSync(`git fetch origin "${defaultBranch}" --quiet`, { stdio: 'ignore' });
+                const mainSha = execSync(`git rev-parse "origin/${defaultBranch}"`, { encoding: 'utf8' }).trim();
+                if (mainSha && mainSha !== githubSha) {
+                  const mainPkgRaw = execSync(`git show "${mainSha}:package.json"`, { encoding: 'utf8' });
+                  const mainPkgVer = String(JSON.parse(mainPkgRaw).version || '').trim().replace(/^v/i, '');
+                  if (pkgVer !== resolvedVer && mainPkgVer === resolvedVer) {
+                    console.log(
+                      `::warning::Release tag ${tagName} pointed to older commit ${githubSha.slice(0, 7)} (v${pkgVer}), while ${defaultBranch} (${mainSha.slice(0, 7)}) has v${mainPkgVer}. Building from ${defaultBranch}.`
+                    );
+                    buildRef = mainSha;
+                  }
+                }
+              } catch {}
+            }
+          } else {
+            // Automatic release on push to main/master (or manual workflow_dispatch):
+            // If package.json version is already published on an older commit (or behind the latest release tag),
+            // automatically bump the patch number so every push publishes a fresh update without manual tagging.
+            const pkgParsed = parseSemver(pkgVer);
+            const tagAlreadyUsedOnOtherCommit =
+              existingTagSha.has(tagName) && existingTagSha.get(tagName) !== githubSha;
+            const pkgNotNewerThanLatest =
+              pkgParsed &&
+              highestTag &&
+              cmpSemver(pkgParsed, highestTag.parsed) <= 0 &&
+              highestTag.sha !== githubSha;
+
+            if (pkgParsed && (tagAlreadyUsedOnOtherCommit || pkgNotNewerThanLatest)) {
+              const base =
+                highestTag && cmpSemver(highestTag.parsed, pkgParsed) > 0
+                  ? highestTag.parsed
+                  : pkgParsed;
+              let nextPatch = base.patch + 1;
+              while (existingTagSha.has(`v${base.major}.${base.minor}.${nextPatch}`)) {
+                nextPatch += 1;
+              }
+              resolvedVer = `${base.major}.${base.minor}.${nextPatch}`;
+              tagName = `v${resolvedVer}`;
+              console.log(
+                `Auto-incremented release version to ${tagName} (package.json is v${pkgVer}, previous latest tag is ${highestTag ? highestTag.tag : 'none'}).`
+              );
+            }
+          }
+
+          const safeTag = tagName.replace(/[^A-Za-z0-9._-]/g, '_');
+          const releaseNotesFile = `RELEASE_NOTES_${safeTag}.md`;
+          const isPrerelease = resolvedVer.includes('-') ? 'true' : 'false';
+
+          const out = [
+            `version=${resolvedVer}`,
+            `tag=${tagName}`,
+            `release_notes_file=${releaseNotesFile}`,
+            `prerelease=${isPrerelease}`,
+            `build_ref=${buildRef}`,
+            `is_draft=${isDraft}`,
+          ].join('\n') + '\n';
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, out);
+          console.log(
+            `Resolved Release: ${tagName} (version ${resolvedVer}, build_ref ${buildRef}, draft=${isDraft}, prerelease=${isPrerelease})`
+          );
+          EOF
 
   build-windows:
     name: Build Windows (x64)
@@ -373,11 +470,12 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ needs.prepare.outputs.build_ref }}
           name: ProTimer ${{ needs.prepare.outputs.tag }}
           body_path: ${{ needs.prepare.outputs.release_notes_file }}
-          draft: false
+          draft: ${{ needs.prepare.outputs.is_draft == 'true' }}
           prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
-          make_latest: ${{ needs.prepare.outputs.prerelease == 'true' && 'false' || 'true' }}
+          make_latest: ${{ needs.prepare.outputs.is_draft == 'true' && 'false' || (needs.prepare.outputs.prerelease == 'true' && 'false' || 'true') }}
           fail_on_unmatched_files: true
           files: |
             release-assets/*

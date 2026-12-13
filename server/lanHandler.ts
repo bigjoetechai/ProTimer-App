@@ -449,6 +449,11 @@ function isPinRateLimited(clientIp: string): boolean {
 
 function recordPinFailure(clientIp: string): void {
   const now = Date.now();
+  if (pinFailureTracker.size > 256) {
+    for (const [ip, rec] of pinFailureTracker.entries()) {
+      if (now > rec.resetAt) pinFailureTracker.delete(ip);
+    }
+  }
   const entry = pinFailureTracker.get(clientIp);
   if (!entry || now > entry.resetAt) {
     pinFailureTracker.set(clientIp, { count: 1, resetAt: now + PIN_RATE_LIMIT_WINDOW_MS });
@@ -474,7 +479,7 @@ export async function handleLanApi(req: IncomingMessage, res: ServerResponse): P
   const [pathname] = url.split('?');
   const method = req.method || 'GET';
 
-  // Helper to read JSON body with strict byte cap to prevent memory exhaustion DoS
+  // Helper to read JSON body with strict byte cap, abort cleanup, and zero leaked promises
   const readBody = (maxBytes = MAX_DEFAULT_BODY_BYTES): Promise<any> => {
     const preParsed = (req as any).body;
     if (preParsed && typeof preParsed === 'object' && Object.keys(preParsed).length > 0) {
@@ -484,58 +489,80 @@ export async function handleLanApi(req: IncomingMessage, res: ServerResponse): P
       return Promise.resolve(preParsed || {});
     }
     return new Promise((resolve) => {
-      let data = '';
+      const chunks: Buffer[] = [];
       let receivedBytes = 0;
-      let aborted = false;
+      let settled = false;
+      const finish = (value: any) => {
+        if (settled) return;
+        settled = true;
+        chunks.length = 0;
+        resolve(value);
+      };
       req.on('data', (chunk: Buffer | string) => {
-        if (aborted) return;
-        receivedBytes += typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length;
+        if (settled) return;
+        const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+        receivedBytes += buf.length;
         if (receivedBytes > maxBytes) {
-          aborted = true;
-          resolve({ __payloadTooLarge: true });
+          finish({ __payloadTooLarge: true });
           try {
-            req.destroy();
+            req.resume();
           } catch {
-            // ignore destroy error
+            // ignore
           }
           return;
         }
-        data += chunk;
+        chunks.push(buf);
       });
       req.on('end', () => {
-        if (aborted) return;
+        if (settled) return;
         try {
-          resolve(data ? JSON.parse(data) : {});
+          const text = chunks.length > 0 ? Buffer.concat(chunks, receivedBytes).toString('utf8') : '';
+          finish(text ? JSON.parse(text) : {});
         } catch {
-          resolve({});
+          finish({});
         }
       });
-      req.on('error', () => {
-        if (!aborted) resolve({});
+      req.on('aborted', () => finish({ __aborted: true }));
+      req.on('close', () => {
+        if (!settled && !(req as any).complete) {
+          finish({ __aborted: true });
+        }
       });
+      req.on('error', () => finish({}));
     });
   };
 
   const sendJson = (statusCode: number, payload: unknown) => {
-    res.writeHead(statusCode, {
-      'Content-Type': 'application/json',
-      'X-Content-Type-Options': 'nosniff',
-      'Cache-Control': 'no-store',
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-ProTimer-Console',
-    });
-    res.end(JSON.stringify(payload));
+    try {
+      if (res.headersSent || res.writableEnded || res.destroyed) return;
+      res.writeHead(statusCode, {
+        'Content-Type': 'application/json',
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'no-store',
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-ProTimer-Console',
+      });
+      res.end(JSON.stringify(payload));
+    } catch {
+      // Ignore write-after-close on aborted client sockets
+    }
   };
 
   // CORS preflight
   if (method === 'OPTIONS') {
-    res.writeHead(204, {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-ProTimer-Console',
-    });
-    res.end();
+    try {
+      if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+        res.writeHead(204, {
+          'Access-Control-Allow-Origin': '*',
+          'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+          'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-ProTimer-Console',
+        });
+        res.end();
+      }
+    } catch {
+      // ignore
+    }
     return true;
   }
 
@@ -788,6 +815,17 @@ export async function handleLanApi(req: IncomingMessage, res: ServerResponse): P
         if (!incoming.preferences.logoImageDataUrl && prev.preferences.logoImageDataUrl) {
           incoming.preferences.logoImageDataUrl = prev.preferences.logoImageDataUrl;
         }
+      } else if (!incoming.preferences && prev.preferences) {
+        incoming.preferences = prev.preferences;
+      }
+      if (incoming.fullLists === undefined && prev.fullLists !== undefined) {
+        incoming.fullLists = prev.fullLists;
+      }
+      if (incoming.allTimers === undefined && prev.allTimers !== undefined) {
+        incoming.allTimers = prev.allTimers;
+      }
+      if (incoming.runLogs === undefined && prev.runLogs !== undefined) {
+        incoming.runLogs = prev.runLogs;
       }
       state.masterState = incoming;
     }
@@ -1230,13 +1268,34 @@ export async function handleLanApi(req: IncomingMessage, res: ServerResponse): P
       }
     }
 
-    // 2. Process primary / Multi Output frame
+    // 2. Process primary / Multi Output frame (supports primaryListId pointer to avoid double base64 JSON payloads)
     const isPrimaryAuthorized =
       authorizedSources.size === 0 || authorizedSources.has(primarySourceName);
-    if (typeof body.frameDataUrl === 'string' && body.frameDataUrl.startsWith('data:image/')) {
-      state.latestNdiFrameDataUrl = body.frameDataUrl;
+    const primaryListEntry =
+      typeof body.primaryListId === 'string' &&
+      body.perListFrames &&
+      typeof body.perListFrames === 'object'
+        ? body.perListFrames[body.primaryListId]
+        : null;
+    const resolvedPrimaryDataUrl =
+      typeof body.frameDataUrl === 'string' && body.frameDataUrl.startsWith('data:image/')
+        ? body.frameDataUrl
+        : primaryListEntry &&
+          typeof primaryListEntry.frameDataUrl === 'string' &&
+          primaryListEntry.frameDataUrl.startsWith('data:image/')
+        ? primaryListEntry.frameDataUrl
+        : null;
+    const resolvedPrimaryRawRgba =
+      typeof body.rawRgbaBase64 === 'string'
+        ? body.rawRgbaBase64
+        : primaryListEntry && typeof primaryListEntry.rawRgbaBase64 === 'string'
+        ? primaryListEntry.rawRgbaBase64
+        : null;
+
+    if (resolvedPrimaryDataUrl) {
+      state.latestNdiFrameDataUrl = resolvedPrimaryDataUrl;
       updatedAnyFrame = true;
-      pushFrameToNdiClients(body.frameDataUrl, null);
+      pushFrameToNdiClients(resolvedPrimaryDataUrl, null);
       if (
         electronNativeDecoder &&
         primarySourceName &&
@@ -1244,7 +1303,7 @@ export async function handleLanApi(req: IncomingMessage, res: ServerResponse): P
         !sentSourcesInBatch.has(primarySourceName)
       ) {
         electronNativeDecoder(
-          body.frameDataUrl,
+          resolvedPrimaryDataUrl,
           primarySourceName,
           state.ndiStream.frameRate,
           state.ndiStream.alphaChannel
@@ -1253,7 +1312,7 @@ export async function handleLanApi(req: IncomingMessage, res: ServerResponse): P
       }
     }
     if (
-      typeof body.rawRgbaBase64 === 'string' &&
+      resolvedPrimaryRawRgba &&
       typeof body.width === 'number' &&
       typeof body.height === 'number' &&
       primarySourceName &&
@@ -1261,7 +1320,7 @@ export async function handleLanApi(req: IncomingMessage, res: ServerResponse): P
       !sentSourcesInBatch.has(primarySourceName)
     ) {
       try {
-        const rawBuf = Buffer.from(body.rawRgbaBase64, 'base64');
+        const rawBuf = Buffer.from(resolvedPrimaryRawRgba, 'base64');
         ndiNativeBridge.sendRawFrame(
           rawBuf,
           body.width,
@@ -1330,23 +1389,33 @@ export async function handleLanApi(req: IncomingMessage, res: ServerResponse): P
       return true;
     }
     const commaIdx = chosenDataUrl.indexOf(',');
+    if (commaIdx < 0) {
+      sendJson(404, { error: 'Invalid cached NDI frame format' });
+      return true;
+    }
     const headerPart = chosenDataUrl.slice(0, commaIdx);
     const base64Part = chosenDataUrl.slice(commaIdx + 1);
     const mimeMatch = headerPart.match(/^data:([^;]+);base64$/);
     const contentType = mimeMatch ? mimeMatch[1] : 'image/png';
     const buffer = Buffer.from(base64Part, 'base64');
 
-    res.writeHead(200, {
-      'Content-Type': contentType,
-      'Content-Length': buffer.length,
-      'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',
-      'Access-Control-Allow-Origin': '*',
-      'X-NDI-Source-Name': chosenSourceName,
-      'X-NDI-Resolution': `${state.ndiStream.width}x${state.ndiStream.height}`,
-      'X-NDI-Framerate': String(state.ndiStream.frameRate),
-      'X-NDI-Groups': state.ndiStream.useCustomGroups ? state.ndiStream.customGroups : 'Public',
-    });
-    res.end(buffer);
+    try {
+      if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+        res.writeHead(200, {
+          'Content-Type': contentType,
+          'Content-Length': buffer.length,
+          'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',
+          'Access-Control-Allow-Origin': '*',
+          'X-NDI-Source-Name': chosenSourceName,
+          'X-NDI-Resolution': `${state.ndiStream.width}x${state.ndiStream.height}`,
+          'X-NDI-Framerate': String(state.ndiStream.frameRate),
+          'X-NDI-Groups': state.ndiStream.useCustomGroups ? state.ndiStream.customGroups : 'Public',
+        });
+        res.end(buffer);
+      }
+    } catch {
+      // Ignore write-after-close
+    }
     return true;
   }
 

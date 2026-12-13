@@ -69,9 +69,10 @@ class DisplaySyncService {
   private lastBusLogoUrl: string | undefined = undefined;
   private lastBusCueImages: Map<string, { bg?: string; logo?: string }> = new Map();
   private isPushingLanState: boolean = false;
-  private pendingLanPush: { state: DisplaySyncPayload; timers: TimerItem[] } | null = null;
+  private pendingLanPush: { state: DisplaySyncPayload; timers?: TimerItem[] } | null = null;
   private trailingLanPushTimeout: any = null;
   private lastLanPushAt: number = 0;
+  private lastFullLanSyncAt: number = 0;
   private lastPushedListId: string | undefined = undefined;
   private lastPushedStatus: string | undefined = undefined;
   private lastPushedTimerId: string | null | undefined = undefined;
@@ -815,7 +816,11 @@ class DisplaySyncService {
     }
   }
 
-  private buildPayload(status: TimerStatus, currentSeconds: number): DisplaySyncPayload {
+  private buildPayload(
+    status: TimerStatus,
+    currentSeconds: number,
+    includeHeavyCollections: boolean = true
+  ): DisplaySyncPayload {
     const snap = timerManagerService.getSnapshot();
     const activeListId = snap.activeListId;
     const allLists = timerManagerService.getAllLists();
@@ -911,9 +916,13 @@ class DisplaySyncService {
       preferences: prefs,
       timerList,
       listActiveCues,
-      fullLists: allLists,
-      allTimers: timerManagerService.getAllTimers(),
-      runLogs: timerManagerService.getRunLogs(),
+      ...(includeHeavyCollections
+        ? {
+            fullLists: allLists,
+            allTimers: timerManagerService.getAllTimers(),
+            runLogs: timerManagerService.getRunLogs(),
+          }
+        : {}),
       isFullscreenActive: this.outputStatus.isFullscreenActive,
       activeFullscreenByList: { ...this.outputStatus.activeFullscreenByList },
       isMultiFullscreenActive: this.outputStatus.isMultiFullscreenActive,
@@ -938,7 +947,7 @@ class DisplaySyncService {
     this.lastLanPushAt = Date.now();
 
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timeoutId = controller ? setTimeout(() => controller.abort(), 4000) : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 8000) : null;
 
     fetch(resolveApiUrl('/api/lan/state'), {
       method: 'POST',
@@ -957,11 +966,32 @@ class DisplaySyncService {
   }
 
   public broadcastCurrentState(status: TimerStatus, currentSeconds: number, immediate: boolean = false) {
-    const payload = this.buildPayload(status, currentSeconds);
-    const allActiveTimers = timerManagerService.getActiveListTimers();
+    const now = Date.now();
+    const snap = timerManagerService.getSnapshot();
+    const structuralChange =
+      immediate ||
+      snap.activeListId !== this.lastPushedListId ||
+      status !== this.lastPushedStatus ||
+      snap.activeTimerId !== this.lastPushedTimerId ||
+      snap.cuedTimerId !== this.lastPushedCuedTimerId;
+    const shouldIncludeHeavy =
+      structuralChange || now - this.lastFullLanSyncAt >= 45000;
+
+    const payload = this.buildPayload(status, currentSeconds, shouldIncludeHeavy);
 
     this.lastPayload = payload;
     this.notifyListeners(payload);
+
+    // Prune image cache entries for deleted lists so Maps stay strictly bounded over 24h+ runs
+    if (payload.listActiveCues && this.lastBusCueImages.size > payload.listActiveCues.length + 4) {
+      const validIds = new Set(payload.listActiveCues.map((c) => c.listId));
+      for (const k of this.lastBusCueImages.keys()) {
+        if (!validIds.has(k)) this.lastBusCueImages.delete(k);
+      }
+      for (const k of this.lastPushedCueImages.keys()) {
+        if (!validIds.has(k)) this.lastPushedCueImages.delete(k);
+      }
+    }
 
     // Optimize BroadcastChannel payload so ticks don't structured-clone megabytes of unchanged base64 strings
     const busPrefs = payload.preferences
@@ -1019,15 +1049,7 @@ class DisplaySyncService {
 
     // Push state to LAN/NDI API for remote network capture & mobile/desktop controllers
     if (this.isMaster && typeof window !== 'undefined') {
-      const now = Date.now();
-      const structuralChange =
-        immediate ||
-        payload.activeListId !== this.lastPushedListId ||
-        payload.status !== this.lastPushedStatus ||
-        payload.activeTimerId !== this.lastPushedTimerId ||
-        payload.cuedTimerId !== this.lastPushedCuedTimerId;
-
-      const lanPrefs = payload.preferences
+      const lanPrefs = shouldIncludeHeavy && payload.preferences
         ? {
             ...payload.preferences,
             backgroundImageDataUrl: '',
@@ -1078,10 +1100,16 @@ class DisplaySyncService {
         preferences: lanPrefs,
       };
 
-      this.pendingLanPush = { state: lanPayload, timers: allActiveTimers };
+      const allActiveTimers = shouldIncludeHeavy
+        ? timerManagerService.getActiveListTimers()
+        : undefined;
 
-      // 200ms (5Hz) throttle for routine running ticks; 0ms immediate for structural/button actions
-      const ROUTINE_PUSH_INTERVAL_MS = 200;
+      this.pendingLanPush = allActiveTimers
+        ? { state: lanPayload, timers: allActiveTimers }
+        : { state: lanPayload };
+
+      // 350ms throttle for routine running ticks; 0ms immediate for structural/button actions
+      const ROUTINE_PUSH_INTERVAL_MS = 350;
       if (!structuralChange && now - this.lastLanPushAt < ROUTINE_PUSH_INTERVAL_MS) {
         if (!this.trailingLanPushTimeout) {
           const remainingMs = Math.max(20, ROUTINE_PUSH_INTERVAL_MS - (now - this.lastLanPushAt));
@@ -1098,6 +1126,9 @@ class DisplaySyncService {
         this.trailingLanPushTimeout = null;
       }
 
+      if (shouldIncludeHeavy) {
+        this.lastFullLanSyncAt = now;
+      }
       this.lastPushedListId = payload.activeListId;
       this.lastPushedStatus = payload.status;
       this.lastPushedTimerId = payload.activeTimerId;

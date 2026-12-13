@@ -155,6 +155,7 @@ export const MainConsolePage: React.FC = () => {
   const [lanModalMode, setLanModalMode] = useState<'lan_control' | 'lan_display'>('lan_control');
   const [isRemoteShareOpen, setIsRemoteShareOpen] = useState(false);
   const [activeCloudRoom, setActiveCloudRoom] = useState<LiveRoomDoc | null>(null);
+  const [globalLiveViewerCount, setGlobalLiveViewerCount] = useState<number>(0);
   const [isPreviewPopoutOpen, setIsPreviewPopoutOpen] = useState(false);
   const [isMultiPreviewPopoutOpen, setIsMultiPreviewPopoutOpen] = useState(false);
   const [isPresenterPopoutOpen, setIsPresenterPopoutOpen] = useState(false);
@@ -234,9 +235,39 @@ export const MainConsolePage: React.FC = () => {
     return lists.find((l) => l.id === snapshot.activeListId) || lists[0] || { id: 'list_1', name: 'List 1', timerIds: [] };
   }, [lists, snapshot.activeListId]);
 
-  // Global Cloud Live Link broadcast payload
-  const cloudBroadcastInput = useMemo<LiveBroadcastInput>(
-    () => ({
+  // Global Cloud Live Link broadcast payload (includes ALL lists for multi-timer & list switcher view)
+  const needsCloudPayload = Boolean(activeCloudRoom?.isLive || isRemoteShareOpen);
+  const cloudBroadcastInput = useMemo<LiveBroadcastInput>(() => {
+    if (!needsCloudPayload) {
+      return {
+        listId: currentList.id,
+        listName: currentList.name,
+        snapshot,
+        timers,
+        activeTimer,
+        cuedTimer,
+        activeMessage: payload?.activeMessage ?? null,
+        isBlackout: Boolean(payload?.isBlackout),
+        isClockMode: Boolean(payload?.isClockMode),
+      };
+    }
+
+    const activeCueSummaries =
+      payload?.listActiveCues && payload.listActiveCues.length > 0
+        ? payload.listActiveCues
+        : timerManagerService.getAllListsActiveCues();
+    const summaryByListId = new Map(activeCueSummaries.map((item) => [item.listId, item]));
+
+    const allLists = lists.map((list, idx) => ({
+      listId: list.id,
+      listName: list.name,
+      listColor: list.color,
+      order: idx,
+      timers: list.id === currentList.id ? timers : getListTimers(list.id),
+      activeCue: summaryByListId.get(list.id) ?? null,
+    }));
+
+    return {
       listId: currentList.id,
       listName: currentList.name,
       snapshot,
@@ -246,24 +277,25 @@ export const MainConsolePage: React.FC = () => {
       activeMessage: payload?.activeMessage ?? null,
       isBlackout: Boolean(payload?.isBlackout),
       isClockMode: Boolean(payload?.isClockMode),
-    }),
-    [
-      currentList.id,
-      currentList.name,
-      snapshot,
-      timers,
-      activeTimer,
-      cuedTimer,
-      payload?.activeMessage,
-      payload?.isBlackout,
-      payload?.isClockMode,
-    ]
-  );
+      allLists,
+    };
+  }, [
+    needsCloudPayload,
+    currentList.id,
+    currentList.name,
+    lists,
+    getListTimers,
+    snapshot,
+    timers,
+    activeTimer,
+    cuedTimer,
+    payload?.listActiveCues,
+    payload?.activeMessage,
+    payload?.isBlackout,
+    payload?.isClockMode,
+  ]);
 
-  const cloudBroadcastInputRef = useRef<LiveBroadcastInput>(cloudBroadcastInput);
-  cloudBroadcastInputRef.current = cloudBroadcastInput;
-
-  // Push real-time state & cue updates whenever active Cloud Run room is live
+  // Push real-time state & cue updates to Firebase Firestore whenever the active room is live
   useEffect(() => {
     if (!activeCloudRoom || !activeCloudRoom.isLive) return;
     void cloudLiveService.syncLiveState(activeCloudRoom.roomId, cloudBroadcastInput, {
@@ -273,20 +305,17 @@ export const MainConsolePage: React.FC = () => {
     });
   }, [activeCloudRoom, cloudBroadcastInput]);
 
-  // Gentle 25-second drift-correction & keep-warm heartbeat while timer is actively running
+  // Track real-time eyes watching the active Global Live link via Firebase Firestore
   useEffect(() => {
-    if (!activeCloudRoom || !activeCloudRoom.isLive) return;
-    const isRunning = snapshot.status === 'running' || snapshot.status === 'overtime';
-    if (!isRunning) return;
-    const timer = window.setInterval(() => {
-      void cloudLiveService.syncLiveState(activeCloudRoom.roomId, cloudBroadcastInputRef.current, {
-        isLive: activeCloudRoom.isLive,
-        showSchedule: activeCloudRoom.showSchedule,
-        title: activeCloudRoom.title,
-      });
-    }, 25000);
-    return () => window.clearInterval(timer);
-  }, [activeCloudRoom, snapshot.status]);
+    if (!activeCloudRoom || !activeCloudRoom.isLive) {
+      setGlobalLiveViewerCount(0);
+      return;
+    }
+    return cloudLiveService.subscribeToViewerCount(
+      activeCloudRoom.roomId,
+      setGlobalLiveViewerCount
+    );
+  }, [activeCloudRoom?.roomId, activeCloudRoom?.isLive]);
 
   const listsSignature = useMemo(
     () => lists.map((l) => `${l.id}:${l.name}`).join('|'),
@@ -980,6 +1009,7 @@ export const MainConsolePage: React.FC = () => {
         }}
         onOpenLanModal={() => setIsLanModalOpen(true)}
         isGlobalLiveActive={Boolean(activeCloudRoom?.isLive)}
+        globalLiveViewerCount={globalLiveViewerCount}
         onOpenGlobalLive={() => setIsRemoteShareOpen(true)}
         onNewTimer={handleAddNewTimer}
         onAddTimerType={handleAddTimerType}
@@ -1313,6 +1343,7 @@ export const MainConsolePage: React.FC = () => {
         isLanControlActive={isLanModalOpen && lanModalMode === 'lan_control'}
         isLanDisplayActive={isLanModalOpen && lanModalMode === 'lan_display'}
         isGlobalLiveActive={Boolean(activeCloudRoom?.isLive)}
+        globalLiveViewerCount={globalLiveViewerCount}
         onOpenGlobalLive={() => setIsRemoteShareOpen(true)}
         fullscreenMonitor={selectedMonitorId}
         onChangeMonitor={(m) => {
@@ -1547,6 +1578,7 @@ export const MainConsolePage: React.FC = () => {
         activeRoom={activeCloudRoom}
         onActiveRoomChange={setActiveCloudRoom}
         broadcastInput={cloudBroadcastInput}
+        viewerCount={globalLiveViewerCount}
       />
 
       <AiAssistantModal
