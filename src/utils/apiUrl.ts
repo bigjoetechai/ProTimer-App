@@ -26,7 +26,7 @@ export function getApiBaseUrl(): string {
       return cachedApiBaseUrl;
     }
     if (typeof electronApi.lanPort === 'number' && electronApi.lanPort > 0) {
-      cachedApiBaseUrl = `http://127.0.0.1:${electronApi.lanPort}`;
+      cachedApiBaseUrl = `http://localhost:${electronApi.lanPort}`;
       return cachedApiBaseUrl;
     }
   }
@@ -37,7 +37,7 @@ export function getApiBaseUrl(): string {
 
   // If loaded via Electron loadFile (file:// protocol), connect to the embedded main-process server
   if (window.location.protocol === 'file:') {
-    return 'http://127.0.0.1:3000';
+    return 'http://localhost:3000';
   }
 
   // When accessed via HTTP/HTTPS (e.g. LAN device or web preview), use same-origin relative URLs
@@ -71,7 +71,7 @@ export function installStandaloneFetchPatch(): void {
       .getAppInfo()
       .then((info: any) => {
         if (info && typeof info.lanPort === 'number' && info.lanPort > 0) {
-          cachedApiBaseUrl = `http://127.0.0.1:${info.lanPort}`;
+          cachedApiBaseUrl = `http://localhost:${info.lanPort}`;
         }
       })
       .catch(() => {});

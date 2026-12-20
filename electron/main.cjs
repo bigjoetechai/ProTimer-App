@@ -4,7 +4,7 @@
  * Application Identity:
  * - Application Name: ProTimer
  * - Application ID: com.protimer.desktop
- * - Version: 3.5.2 (read dynamically from package.json)
+ * - Version: 3.5.3 (read dynamically from package.json)
  *
  * Implements:
  * 1. Single-Instance Lock & Windows Application User Model ID (`com.protimer.desktop`).
@@ -1829,7 +1829,7 @@ function startEmbeddedProductionServer() {
       try {
         if (handleEmbeddedLanApi(req, res)) return;
 
-        const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
+        const parsedUrl = new URL(req.url || '/', 'http://localhost');
         let decodedPathname = '/';
         try {
           decodedPathname = decodeURIComponent(parsedUrl.pathname);
@@ -1900,7 +1900,8 @@ function startEmbeddedProductionServer() {
       server.listen(portToTry, '0.0.0.0', () => {
         const addr = server.address();
         activeLanPort = typeof addr === 'object' && addr ? addr.port : portToTry;
-        localServerUrl = `http://127.0.0.1:${activeLanPort}`;
+        // Use `localhost` (not `127.0.0.1`) so Firebase Auth recognizes it as a default authorized domain
+        localServerUrl = `http://localhost:${activeLanPort}`;
         embeddedServer = server;
         resolve(localServerUrl);
       });

@@ -989,8 +989,15 @@ function formatReadableAuthError(err: unknown): string {
       return 'Sign-in popup was blocked by the browser. Allow popups for this site and try again.';
     case 'auth/cancelled-popup-request':
       return 'Sign-in request was cancelled. Please try again.';
-    case 'auth/unauthorized-domain':
-      return 'This domain is not authorized for Firebase Google Sign-In. Open ProTimer from your hosted URL or add this domain in Firebase Console -> Authentication -> Settings -> Authorized domains.';
+    case 'auth/unauthorized-domain': {
+      const host =
+        typeof window !== 'undefined' && window.location?.hostname
+          ? window.location.hostname
+          : 'this domain';
+      const projectId = auth.app?.options?.projectId;
+      const projectHint = projectId ? ` (project: ${projectId})` : '';
+      return `The domain "${host}" is not authorized for Firebase Google Sign-In. Add "${host}" in Firebase Console${projectHint} -> Authentication -> Settings -> Authorized domains.`;
+    }
     case 'auth/network-request-failed':
       return 'Network error while signing in with Google. Check your internet connection.';
     default:

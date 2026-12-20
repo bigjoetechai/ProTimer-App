@@ -41,8 +41,8 @@ const VALID_DISPLAY_TARGETS = new Set([
 contextBridge.exposeInMainWorld('electronAPI', {
   isElectron: true,
   lanPort: detectedLanPort,
-  apiBaseUrl: `http://127.0.0.1:${detectedLanPort}`,
-  getApiBaseUrl: () => `http://127.0.0.1:${detectedLanPort}`,
+  apiBaseUrl: `http://localhost:${detectedLanPort}`,
+  getApiBaseUrl: () => `http://localhost:${detectedLanPort}`,
   getLanPort: () => detectedLanPort,
 
   postBusMessage: (envelope) => {

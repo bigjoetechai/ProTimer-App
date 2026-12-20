@@ -57,7 +57,7 @@ jobs:
           const { execSync } = require('child_process');
           const fs = require('fs');
 
-          const pkgVer = String(JSON.parse(fs.readFileSync('package.json', 'utf8')).version || '3.5.2')
+          const pkgVer = String(JSON.parse(fs.readFileSync('package.json', 'utf8')).version || '3.5.3')
             .trim()
             .replace(/^v/i, '');
           const eventName = process.env.GITHUB_EVENT_NAME || '';
